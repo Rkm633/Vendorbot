@@ -266,6 +266,8 @@ func NormalizeOrderStatus(rawStatus string) string {
 		return "PROCESSING"
 	case "CANCELLED", "CANCELED":
 		return "CANCELLED"
+	case "REJECTED", "DECLINED":
+		return "REJECTED"
 	case "NEW", "CONFIRMED", "ORDER_CONFIRMED":
 		return "CONFIRMED"
 	default:
@@ -295,6 +297,7 @@ func SendOrderStatusUpdateWhatsApp(_ string, jid string, customerPhone string, o
 	custName := "Customer"
 	riderName := ""
 	riderPhone := ""
+	riderVehicle := ""
 	deliveryOTP := ""
 	eta := ""
 
@@ -317,6 +320,7 @@ func SendOrderStatusUpdateWhatsApp(_ string, jid string, customerPhone string, o
 		totalAmt = ord.TotalAmount
 		riderName = strings.TrimSpace(ord.DeliveryPartnerName)
 		riderPhone = strings.TrimSpace(ord.DeliveryPartnerPhone)
+		riderVehicle = strings.TrimSpace(ord.DeliveryPartnerVehicle)
 		deliveryOTP = strings.TrimSpace(ord.DeliveryOTP)
 		eta = strings.TrimSpace(ord.EstimatedDelivery)
 	}
@@ -327,6 +331,9 @@ func SendOrderStatusUpdateWhatsApp(_ string, jid string, customerPhone string, o
 	}
 	if riderPhone != "" {
 		riderBlock.WriteString(fmt.Sprintf("\n📞 *Partner Phone:* %s", riderPhone))
+	}
+	if riderVehicle != "" {
+		riderBlock.WriteString(fmt.Sprintf("\n🛵 *Vehicle:* %s", riderVehicle))
 	}
 	if deliveryOTP != "" {
 		riderBlock.WriteString(fmt.Sprintf("\n🔐 *Delivery OTP:* *%s* _(Share only upon receiving your order)_", deliveryOTP))
@@ -370,6 +377,11 @@ func SendOrderStatusUpdateWhatsApp(_ string, jid string, customerPhone string, o
 	case "CANCELLED":
 		statusMsg = fmt.Sprintf(
 			"❌ *Order Cancelled*\n\nHello *%s*, your order *#%s* from *%s* has been cancelled. Reply here anytime if you need assistance! 🙏",
+			custName, cleanOrdID, storeName,
+		)
+	case "REJECTED":
+		statusMsg = fmt.Sprintf(
+			"❌ *Order Declined*\n\nHello *%s*, unfortunately your order *#%s* from *%s* could not be accepted at this time. Reply here anytime if you need assistance! 🙏",
 			custName, cleanOrdID, storeName,
 		)
 	default:

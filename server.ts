@@ -314,6 +314,7 @@ interface Order {
   payment_qr_url?: string;
   delivery_partner_name?: string;
   delivery_partner_phone?: string;
+  delivery_partner_vehicle?: string;
   delivery_otp?: string;
   estimated_delivery?: string;
   status_updated_by?: string;
@@ -706,6 +707,7 @@ function decodeOrderItem(raw: any): Partial<Order> {
     payment_qr_url: parseFlexString(raw.payment_qr_url) || undefined,
     delivery_partner_name: parseFlexString(firstDefined(raw, 'delivery_partner_name', 'rider_name')) || undefined,
     delivery_partner_phone: parseFlexString(firstDefined(raw, 'delivery_partner_phone', 'rider_phone')) || undefined,
+    delivery_partner_vehicle: parseFlexString(firstDefined(raw, 'delivery_partner_vehicle', 'rider_vehicle', 'vehicle_number')) || undefined,
     delivery_otp: parseFlexString(firstDefined(raw, 'delivery_otp', 'otp')) || undefined,
     estimated_delivery: parseFlexString(firstDefined(raw, 'estimated_delivery', 'eta')) || undefined,
     status_updated_by: parseFlexString(raw.status_updated_by) || undefined,
@@ -1097,6 +1099,124 @@ function upsertCustomerRAM(partial: Partial<Customer>): Customer | null {
   return upsertCustomerWithChangeCheckRAM(partial).customer;
 }
 
+function deleteCustomerRAM(phone: string): boolean {
+  const cleanPhone = normalizePhone(phone);
+  if (!cleanPhone) return false;
+  const hadCust = ramStore.customers.delete(cleanPhone);
+  const hadCart = ramStore.activeCarts.delete(cleanPhone);
+  const hadChat = ramStore.chats.delete(cleanPhone);
+  return hadCust || hadCart || hadChat;
+}
+
+function rekeyCustomerRAM(originalPhone: string, newPhone: string): boolean {
+  const oldKey = normalizePhone(originalPhone);
+  const newKey = normalizePhone(newPhone);
+  if (!oldKey || !newKey || oldKey === newKey) return false;
+  let moved = false;
+  const oldCust = ramStore.customers.get(oldKey);
+  if (oldCust) {
+    if (!ramStore.customers.has(newKey)) {
+      ramStore.customers.set(newKey, {
+        ...oldCust,
+        wa_number: newKey,
+        jid: `${newKey}@s.whatsapp.net`,
+        updated_at: new Date().toISOString(),
+      });
+    }
+    ramStore.customers.delete(oldKey);
+    moved = true;
+  }
+  const oldCart = ramStore.activeCarts.get(oldKey);
+  if (oldCart && oldCart.length > 0) {
+    if (!ramStore.activeCarts.has(newKey)) {
+      ramStore.activeCarts.set(newKey, [...oldCart]);
+    }
+    ramStore.activeCarts.delete(oldKey);
+    moved = true;
+  }
+  const oldChats = ramStore.chats.get(oldKey);
+  if (oldChats && oldChats.length > 0) {
+    if (!ramStore.chats.has(newKey)) {
+      ramStore.chats.set(
+        newKey,
+        oldChats.map((rec) => ({ ...rec, customer_phone: newKey }))
+      );
+    }
+    ramStore.chats.delete(oldKey);
+    moved = true;
+  }
+  return moved;
+}
+
+function deleteOrderRAM(orderId: string): boolean {
+  const key = String(orderId || '').trim().toUpperCase();
+  if (!key) return false;
+  return ramStore.orders.delete(key);
+}
+
+function isSafeExternalHttpUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host) return false;
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata' ||
+      host === '::1' ||
+      host === '0:0:0:0:0:0:0:1' ||
+      host === '::' ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:')
+    ) {
+      return false;
+    }
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+      const a = Number(ipv4[1]);
+      const b = Number(ipv4[2]);
+      if (a === 0 || a === 10 || a === 127) return false;
+      if (a === 169 && b === 254) return false;
+      if (a === 172 && b >= 16 && b <= 31) return false;
+      if (a === 192 && b === 168) return false;
+      if (a === 100 && b >= 64 && b <= 127) return false;
+      if (a >= 224) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function summarizeForRAMChat(text: string, maxLen = 160): string {
+  const collapsed = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!collapsed || collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, maxLen - 1)}…`;
+}
+
+let outboundPaceChain: Promise<void> = Promise.resolve();
+let lastOutboundSendMs = 0;
+
+async function paceOutboundSend(minGapMs = 350): Promise<void> {
+  const run = outboundPaceChain.then(async () => {
+    const now = Date.now();
+    const wait = lastOutboundSendMs > 0 ? Math.max(0, minGapMs - (now - lastOutboundSendMs)) : 0;
+    if (wait > 0) {
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+    lastOutboundSendMs = Date.now();
+  });
+  outboundPaceChain = run.catch(() => undefined);
+  await run;
+}
+
 function cartLineKey(productId: string, variant?: string): string {
   return `${productId}::${String(variant || '').trim().toLowerCase()}`;
 }
@@ -1211,6 +1331,7 @@ function upsertOrderRAM(raw: Partial<Order>, fromCentral = false): { order: Orde
     payment_qr_url: raw.payment_qr_url || existing?.payment_qr_url,
     delivery_partner_name: raw.delivery_partner_name || existing?.delivery_partner_name,
     delivery_partner_phone: raw.delivery_partner_phone || existing?.delivery_partner_phone,
+    delivery_partner_vehicle: raw.delivery_partner_vehicle || existing?.delivery_partner_vehicle,
     delivery_otp: raw.delivery_otp || existing?.delivery_otp,
     estimated_delivery: raw.estimated_delivery || existing?.estimated_delivery,
     status_updated_by: fromCentral ? 'central' : existing?.status_updated_by || 'bot',
@@ -1223,9 +1344,10 @@ function upsertOrderRAM(raw: Partial<Order>, fromCentral = false): { order: Orde
 
 function buildDeliveryStatusAlert(ord: Order): string {
   const st = ord.order_status.toUpperCase();
+  const vehicleInfo = ord.delivery_partner_vehicle ? `\n🚘 *Vehicle:* ${ord.delivery_partner_vehicle}` : '';
   const riderInfo = ord.delivery_partner_name
-    ? `\n🛵 *Delivery Partner:* ${ord.delivery_partner_name}${ord.delivery_partner_phone ? ` (+${normalizePhone(ord.delivery_partner_phone)})` : ''}`
-    : '';
+    ? `\n🛵 *Delivery Partner:* ${ord.delivery_partner_name}${ord.delivery_partner_phone ? ` (+${normalizePhone(ord.delivery_partner_phone)})` : ''}${vehicleInfo}`
+    : vehicleInfo;
   const otpInfo = ord.delivery_otp ? `\n🔐 *Delivery OTP:* *${ord.delivery_otp}* (Share only upon delivery)` : '';
   const etaInfo = ord.estimated_delivery ? `\n⏱️ *ETA:* ${ord.estimated_delivery}` : '';
 
@@ -1244,6 +1366,8 @@ function buildDeliveryStatusAlert(ord: Order): string {
       return `✅ *Order Delivered!* (#${ord.order_id})\n\n*${ramStore.vendor.business_name}* se shopping karne ke liye dhanyavaad! Agli baar fir seva ka mauka dein.`;
     case 'CANCELLED':
       return `❌ *Order Cancelled* (#${ord.order_id})\n\nKisi bhi sahayata ya refund jaankari ke liye yahan reply karein.`;
+    case 'REJECTED':
+      return `❌ *Order Declined* (#${ord.order_id})\n\nKshama karein, aapka order abhi accept nahi ho paya. Sahayata ke liye yahan reply karein.`;
     default:
       return `📦 *Order #${ord.order_id} Update:* Status ab *${st}* hai.${riderInfo}${otpInfo}${etaInfo}`;
   }
@@ -1284,22 +1408,25 @@ function applyVendorSection(v: Record<string, any>): void {
     next_open_time: setStr(v.next_open_time, curr.next_open_time),
     min_order_amount: setNum(firstDefined(v, 'min_order_amount', 'minimum_order_amount', 'min_order'), curr.min_order_amount),
     estimated_delivery_time: setStr(firstDefined(v, 'estimated_delivery_time', 'delivery_eta', 'eta'), curr.estimated_delivery_time),
-    subscription_active: setBool(v.subscription_active, curr.subscription_active),
+    subscription_active: setBool(firstDefined(v, 'subscription_active', 'subscription_valid'), curr.subscription_active),
     subscription_valid_until: setStr(firstDefined(v, 'subscription_valid_until', 'subscription_expires_at'), curr.subscription_valid_until),
     admin_ai_auto_reply_allowed: setBool(
-      firstDefined(v, 'admin_ai_auto_reply_allowed', 'admin_ai_allowed'),
+      firstDefined(v, 'admin_ai_auto_reply_allowed', 'admin_ai_allowed', 'auto_reply_enabled'),
       curr.admin_ai_auto_reply_allowed
     ),
     admin_pause_reason: setStr(v.admin_pause_reason, curr.admin_pause_reason),
   };
 }
 
-function applyAISection(a: Record<string, any>): void {
+function applyAISection(a: Record<string, any>): boolean {
   const curr = ramStore.ai;
   const tempRaw = firstDefined(a, 'temperature', 'ai_temperature');
   const nextTemp = tempRaw !== undefined && tempRaw !== null && tempRaw !== '' ? parseFlexNumber(tempRaw, curr.temperature) : curr.temperature;
   const keysRaw = a.api_keys;
   const backupRaw = firstDefined(a, 'backup_api_keys', 'fallback_api_keys');
+  const promptRaw = firstDefined(a, 'system_prompt', 'prompt', 'instructions');
+  const nextPrompt = promptRaw !== undefined ? parseFlexString(promptRaw) : curr.system_prompt;
+  const systemPromptChanged = promptRaw !== undefined && nextPrompt !== curr.system_prompt;
 
   ramStore.ai = {
     provider: firstDefined(a, 'provider', 'ai_provider') !== undefined ? parseFlexString(firstDefined(a, 'provider', 'ai_provider')) : curr.provider,
@@ -1310,15 +1437,14 @@ function applyAISection(a: Record<string, any>): void {
     backup_api_keys: backupRaw !== undefined && backupRaw !== null ? parseFlexStringArray(backupRaw) : curr.backup_api_keys,
     model: firstDefined(a, 'model', 'ai_model') !== undefined ? parseFlexString(firstDefined(a, 'model', 'ai_model')) : curr.model,
     temperature: nextTemp > 0 ? nextTemp : 0.7,
-    system_prompt: firstDefined(a, 'system_prompt', 'prompt', 'instructions') !== undefined
-      ? parseFlexString(firstDefined(a, 'system_prompt', 'prompt', 'instructions'))
-      : curr.system_prompt,
+    system_prompt: nextPrompt,
     store_policies: firstDefined(a, 'store_policies', 'policies') !== undefined
       ? parseFlexString(firstDefined(a, 'store_policies', 'policies'))
       : curr.store_policies,
     auto_reply: parseFlexBool(firstDefined(a, 'auto_reply', 'ai_auto_reply', 'enabled'), curr.auto_reply),
     import_catalog: parseFlexBool(firstDefined(a, 'import_catalog', 'import_catalog_details'), curr.import_catalog),
   };
+  return systemPromptChanged;
 }
 
 function applyVendorManagementSection(vmRaw: Record<string, any>): void {
@@ -1463,6 +1589,9 @@ function getBlankBannerCacheStats(): { cached: boolean; size_bytes: number; url:
 }
 
 async function downloadCompressedBannerBuffer(bannerUrl: string): Promise<Buffer> {
+  if (!isSafeExternalHttpUrl(bannerUrl)) {
+    throw new Error('rejected unsafe banner url');
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 15000);
   try {
@@ -4682,7 +4811,7 @@ app.post('/api/sync/full', verifyCentralWebhookAuth, (req: Request, res: Respons
   try {
     const { warnings } = hydrateRAM(req.body);
     markInbound('full');
-    const resp: Record<string, any> = { status: 'success', stats: getStats() };
+    const resp: Record<string, any> = { status: 'success', bot_mode: ramStore.botMode, stats: getStats() };
     if (warnings.length > 0) resp.warnings = warnings;
     res.json(resp);
   } catch (err: any) {
@@ -4697,6 +4826,8 @@ app.post('/api/sync/vendor', verifyCentralWebhookAuth, (req: Request, res: Respo
   }
   const data = isPlainObject(req.body.data) ? { ...req.body, ...req.body.data } : req.body;
   const warnings: string[] = [];
+  const slicesUpdated: string[] = [];
+  let systemPromptChanged = false;
 
   const vRaw = firstDefined(data, 'vendor', 'business', 'store');
   const rawMode = firstDefined(data, 'bot_mode') ?? (isPlainObject(vRaw) ? firstDefined(vRaw, 'bot_mode') : undefined);
@@ -4704,38 +4835,52 @@ app.post('/api/sync/vendor', verifyCentralWebhookAuth, (req: Request, res: Respo
     ramStore.botMode = normalizeBotMode(rawMode);
   }
   if (vRaw !== undefined) {
-    if (isPlainObject(vRaw)) applyVendorSection(vRaw);
-    else warnings.push('vendor section is not a JSON object');
+    if (isPlainObject(vRaw)) {
+      applyVendorSection(vRaw);
+      slicesUpdated.push('vendor');
+    } else warnings.push('vendor section is not a JSON object');
   }
   const aiRaw = firstDefined(data, 'ai', 'ai_config', 'ai_settings');
   if (aiRaw !== undefined) {
-    if (isPlainObject(aiRaw)) applyAISection(aiRaw);
-    else warnings.push('ai section is not a JSON object');
+    if (isPlainObject(aiRaw)) {
+      systemPromptChanged = applyAISection(aiRaw);
+      slicesUpdated.push('ai');
+    } else warnings.push('ai section is not a JSON object');
   }
   const payRaw = firstDefined(data, 'payment', 'payment_config', 'payment_settings');
   const topBannerFallback = parseFlexString(firstDefined(data, 'universal_qr_banner_url', 'qr_banner_url')).trim();
-  if (payRaw !== undefined || topBannerFallback) {
+  const topBannerTpl = firstDefined(data, 'banner_template');
+  if (payRaw !== undefined || topBannerFallback || topBannerTpl !== undefined) {
     if (payRaw !== undefined && !isPlainObject(payRaw)) {
       warnings.push('payment section is not a JSON object');
     } else {
       const mergedPay = isPlainObject(payRaw) ? { ...payRaw } : {};
+      if (topBannerTpl !== undefined && mergedPay.banner_template === undefined) {
+        mergedPay.banner_template = topBannerTpl;
+      }
       if (topBannerFallback && !mergedPay.universal_qr_banner_url) {
         mergedPay.universal_qr_banner_url = topBannerFallback;
       }
       applyPaymentSection(mergedPay);
+      slicesUpdated.push('payment');
     }
   }
   const vmRaw = firstDefined(data, 'vendor_management');
   if (vmRaw !== undefined) {
-    if (isPlainObject(vmRaw)) applyVendorManagementSection(vmRaw);
-    else warnings.push('vendor_management section is not a JSON object');
+    if (isPlainObject(vmRaw)) {
+      applyVendorManagementSection(vmRaw);
+      slicesUpdated.push('vendor_management');
+    } else warnings.push('vendor_management section is not a JSON object');
   }
 
   markInbound('vendor');
   const resp: Record<string, any> = {
     status: 'success',
     bot_mode: ramStore.botMode,
-    message: 'Vendor, AI, Payment & Vendor Management configuration synced to RAM',
+    slices_updated: slicesUpdated,
+    system_prompt_changed: systemPromptChanged,
+    message: 'Vendor configuration slice(s) merged into RAM',
+    stats: getStats(),
   };
   if (warnings.length > 0) resp.warnings = warnings;
   res.json(resp);
@@ -4748,7 +4893,10 @@ app.post('/api/sync/products', verifyCentralWebhookAuth, (req: Request, res: Res
   }
   const { action, products, product } = req.body;
   const act = parseFlexString(action || 'replace').toLowerCase();
-  const productId = parseFlexString(firstDefined(req.body, 'product_id', 'id'));
+  let productId = parseFlexString(firstDefined(req.body, 'product_id', 'id'));
+  if (!productId && isPlainObject(product)) {
+    productId = parseFlexString(firstDefined(product, 'id', 'product_id'));
+  }
   const warnings: string[] = [];
 
   if (act === 'delete') {
@@ -4807,16 +4955,41 @@ app.post('/api/sync/customer', verifyCentralWebhookAuth, (req: Request, res: Res
     res.status(400).json({ status: 'error', message: 'Invalid JSON body: expected a JSON object' });
     return;
   }
+  const action = parseFlexString(req.body.action || 'upsert').toLowerCase() || 'upsert';
   const targetRaw = req.body.customer !== undefined && req.body.customer !== null ? req.body.customer : req.body;
-  try {
-    const decoded = decodeCustomerItem(targetRaw);
-    const saved = upsertCustomerRAM({ ...decoded, source: decoded.source || 'website' });
-    if (!saved) {
-      res.status(400).json({ status: 'error', message: 'Invalid customer JSON: wa_number / customer_phone is required' });
+  const pickField = (...keys: string[]) => {
+    const fromNested = isPlainObject(targetRaw) ? firstDefined(targetRaw, ...keys) : undefined;
+    const fromTop = firstDefined(req.body, ...keys);
+    return parseFlexString(fromNested !== undefined ? fromNested : fromTop);
+  };
+
+  if (action === 'delete') {
+    const phone = normalizePhone(pickField('phone', 'wa_number', 'customer_phone', 'original_phone', 'mobile'));
+    if (!phone) {
+      res.status(400).json({ status: 'error', message: 'customer phone is required for delete' });
       return;
     }
+    const deleted = deleteCustomerRAM(phone);
     markInbound('customer');
-    res.json({ status: 'success', customer: saved });
+    res.json({ status: 'success', action: 'delete', deleted, phone });
+    return;
+  }
+
+  try {
+    const decoded = decodeCustomerItem(targetRaw);
+    if (!decoded.wa_number) {
+      decoded.wa_number = pickField('phone', 'wa_number', 'customer_phone', 'mobile');
+    }
+    const nextPhone = normalizePhone(decoded.wa_number || '');
+    if (!nextPhone) {
+      res.status(400).json({ status: 'error', message: 'Invalid customer JSON: phone / wa_number is required' });
+      return;
+    }
+    const originalPhone = normalizePhone(pickField('original_phone', 'old_phone', 'previous_phone'));
+    const rekeyed = Boolean(originalPhone && originalPhone !== nextPhone && rekeyCustomerRAM(originalPhone, nextPhone));
+    const saved = upsertCustomerRAM({ ...decoded, wa_number: nextPhone, source: decoded.source || 'website' });
+    markInbound('customer');
+    res.json({ status: 'success', action, rekeyed, customer: saved });
   } catch (err: any) {
     res.status(400).json({ status: 'error', message: `Invalid customer JSON: ${err?.message || String(err)}` });
   }
@@ -4832,8 +5005,20 @@ app.post('/api/sync/cart', verifyCentralWebhookAuth, (req: Request, res: Respons
     res.status(400).json({ status: 'error', message: 'customer_phone is required' });
     return;
   }
-  const replace = parseFlexBool(req.body.replace, true);
-  const { items: decodedItems, warnings } = decodeCartItemsList(firstDefined(req.body, 'items', 'cart_items'));
+  const cartObj = req.body.cart;
+  let replace = parseFlexBool(req.body.replace, true);
+  let rawItems: any;
+  if (isPlainObject(cartObj)) {
+    rawItems = firstDefined(cartObj, 'items', 'cart_items');
+    if (cartObj.replace !== undefined) {
+      replace = parseFlexBool(cartObj.replace, replace);
+    }
+  } else if (Array.isArray(cartObj)) {
+    rawItems = cartObj;
+  } else {
+    rawItems = firstDefined(req.body, 'items', 'cart_items');
+  }
+  const { items: decodedItems, warnings } = decodeCartItemsList(rawItems);
   const items = decodedItems.map((it) => ({ ...it, source: it.source || 'website' }));
   const result = upsertCartValidatedRAM(phone, items, replace, false);
   markInbound('cart');
@@ -4842,105 +5027,179 @@ app.post('/api/sync/cart', verifyCentralWebhookAuth, (req: Request, res: Respons
   res.json(resp);
 });
 
-// Central Brain pushes final order confirmation (after verifying online payment or approving COD) & delivery partner updates here.
+// Central Brain pushes order lifecycle events (created/confirmed/paid/status_updated/updated/deleted/cancelled/rejected/dispatched/delivered).
 app.post('/api/sync/order', verifyCentralWebhookAuth, (req: Request, res: Response) => {
   if (!isPlainObject(req.body)) {
     res.status(400).json({ status: 'error', message: 'Invalid JSON body: expected a JSON object' });
     return;
   }
+  const ev = parseFlexString(req.body.event).toLowerCase().trim();
+  const topOrderId = parseFlexString(firstDefined(req.body, 'order_id', 'id'));
   const rawOrder = req.body.order !== undefined && req.body.order !== null ? req.body.order : req.body;
+
+  // 1. Handle event === "order.deleted": silent RAM eviction + stop poller, NEVER send WhatsApp.
+  if (ev === 'order.deleted') {
+    const delId = topOrderId || (isPlainObject(rawOrder) ? parseFlexString(firstDefined(rawOrder, 'order_id', 'id')) : '');
+    if (!delId) {
+      res.status(400).json({ status: 'error', message: 'order_id is required for order.deleted' });
+      return;
+    }
+    stopPaymentVerificationPoller(delId);
+    const deleted = deleteOrderRAM(delId);
+    markInbound('order');
+    res.json({ status: 'success', event: 'order.deleted', deleted, order_id: delId });
+    return;
+  }
+
   let decodedOrder: Partial<Order>;
   try {
-    decodedOrder = decodeOrderItem(rawOrder);
+    const mergedRawOrder = isPlainObject(rawOrder) && !rawOrder.order_id && !rawOrder.id && topOrderId
+      ? { ...rawOrder, order_id: topOrderId }
+      : rawOrder;
+    decodedOrder = decodeOrderItem(mergedRawOrder);
   } catch (err: any) {
     res.status(400).json({ status: 'error', message: `Invalid order JSON: ${err?.message || String(err)}` });
     return;
   }
   const { order: saved, statusChanged } = upsertOrderRAM({ ...decodedOrder, source: decodedOrder.source || 'website' }, true);
-  const ev = parseFlexString(req.body.event).toLowerCase();
   const isPaidOrConfirmedEvent = ev === 'order.paid' || ev === 'order.confirmed';
-  const isFinalConfirm =
-    isPaidOrConfirmedEvent ||
-    ev === 'order.created' ||
-    (statusChanged && (saved?.order_status === 'CONFIRMED' || saved?.payment_status === 'PAID'));
+  const isTerminalNegative =
+    ev === 'order.cancelled' ||
+    ev === 'order.rejected' ||
+    saved?.order_status === 'CANCELLED' ||
+    saved?.order_status === 'REJECTED' ||
+    saved?.payment_status === 'CANCELLED' ||
+    saved?.payment_status === 'FAILED';
 
   if (saved && saved.order_id) {
-    if (
-      isPaidOrConfirmedEvent ||
-      saved.payment_status === 'PAID' ||
-      saved.order_status === 'CONFIRMED' ||
-      saved.payment_status === 'CANCELLED' ||
-      saved.order_status === 'CANCELLED'
-    ) {
+    if (isPaidOrConfirmedEvent || saved.payment_status === 'PAID' || saved.order_status === 'CONFIRMED' || isTerminalNegative) {
       stopPaymentVerificationPoller(saved.order_id);
     }
   }
 
+  const customMsg = parseFlexString(
+    firstDefined(req.body, 'whatsapp_message', 'custom_message') ??
+      (isPlainObject(rawOrder) ? firstDefined(rawOrder, 'whatsapp_message', 'custom_message') : undefined)
+  ).trim();
+
+  let notified = false;
   if (saved && saved.customer_phone) {
+    const clearCustomerCart = isPaidOrConfirmedEvent || ev === 'order.created' || saved.order_status === 'CONFIRMED';
     upsertCustomerRAM({
       wa_number: saved.customer_phone,
       full_name: saved.customer_name,
       delivery_address: saved.delivery_address,
       contact_phone: saved.delivery_phone,
-      current_state: isFinalConfirm ? 'ORDER_CONFIRMED' : undefined,
+      current_state: clearCustomerCart ? 'ORDER_CONFIRMED' : undefined,
       payment_status: saved.payment_status,
-      current_order_id: isFinalConfirm ? '' : saved.order_id,
+      current_order_id: clearCustomerCart ? '' : saved.order_id,
       last_order_details: `Order #${saved.order_id} (₹${saved.total_amount.toFixed(2)} • ${saved.order_status})`,
       source: saved.source,
     });
-    if (isFinalConfirm) {
+    if (clearCustomerCart) {
       ramStore.activeCarts.delete(saved.customer_phone);
     }
 
     const notifyOpt = parseFlexBoolOpt(req.body.notify_whatsapp);
-    if (isPaidOrConfirmedEvent || saved.payment_status === 'PAID') {
-      // STRICT DEDUPLICATION: Only notify if notify_whatsapp === true AND order_id not yet in notifiedPaidOrders.
-      if (notifyOpt === true && markOrderPaidNotifiedOnce(saved.order_id)) {
-        const txnId = parseFlexString(
-          firstDefined(req.body, 'txn_id', 'txnid', 'transaction_id', 'utr') ??
-            (isPlainObject(rawOrder) ? firstDefined(rawOrder, 'txn_id', 'txnid', 'transaction_id', 'utr') : undefined)
-        );
-        sendPaidOrderConfirmationPreview({
-          orderId: saved.order_id,
-          customerPhone: saved.customer_phone,
-          customerName: saved.customer_name,
-          totalAmount: saved.total_amount,
-          txnId,
-          deliveryAddress: saved.delivery_address,
-        });
-      }
-    } else {
-      const shouldNotify = notifyOpt !== undefined ? notifyOpt : statusChanged || isFinalConfirm;
-      if (shouldNotify) {
-        const msg = isFinalConfirm
-          ? `🎉 *Order Confirmed by Central Mall!* (#${saved.order_id})\n\n• Total: *₹${saved.total_amount.toFixed(2)}* (${saved.payment_mode} · ${saved.payment_status})\n• Order confirmed and ready for processing!`
-          : buildDeliveryStatusAlert(saved);
-        appendChatRAM(saved.customer_phone, 'assistant', 'outgoing_ai', msg);
-        pushLiveEvent(saved.customer_phone, msg, 'outgoing_ai');
+    const shouldNotify =
+      notifyOpt !== undefined
+        ? notifyOpt
+        : ev === 'order.updated' || isPaidOrConfirmedEvent
+          ? false
+          : statusChanged || ev === 'order.created';
+
+    if (shouldNotify) {
+      const canSend =
+        isPaidOrConfirmedEvent || ev === 'order.created'
+          ? markOrderPaidNotifiedOnce(saved.order_id)
+          : true;
+      if (canSend) {
+        notified = true;
+        if (customMsg) {
+          // Send Central Node's verbatim custom_message / whatsapp_message
+          pushLiveEvent(saved.customer_phone, customMsg, 'outgoing_ai');
+          appendChatRAM(saved.customer_phone, 'assistant', 'outgoing_ai', summarizeForRAMChat(customMsg, 160));
+        } else if (isPaidOrConfirmedEvent) {
+          const txnId = parseFlexString(
+            firstDefined(req.body, 'txn_id', 'txnid', 'transaction_id', 'utr') ??
+              (isPlainObject(rawOrder) ? firstDefined(rawOrder, 'txn_id', 'txnid', 'transaction_id', 'utr') : undefined) ??
+              saved.txn_id
+          );
+          sendPaidOrderConfirmationPreview({
+            orderId: saved.order_id,
+            customerPhone: saved.customer_phone,
+            customerName: saved.customer_name,
+            totalAmount: saved.total_amount,
+            txnId,
+            deliveryAddress: saved.delivery_address,
+          });
+        } else if (ev === 'order.created') {
+          const msg = `🎉 *Order Confirmed by Central Mall!* (#${saved.order_id})\n\n• Total: *₹${saved.total_amount.toFixed(2)}* (${saved.payment_mode} · ${saved.payment_status})\n• Order confirmed and ready for processing!`;
+          appendChatRAM(saved.customer_phone, 'assistant', 'outgoing_ai', summarizeForRAMChat(msg, 160));
+          pushLiveEvent(saved.customer_phone, msg, 'outgoing_ai');
+        } else {
+          const msg = buildDeliveryStatusAlert(saved);
+          appendChatRAM(saved.customer_phone, 'assistant', 'outgoing_ai', summarizeForRAMChat(msg, 160));
+          pushLiveEvent(saved.customer_phone, msg, 'outgoing_ai');
+        }
       }
     }
   }
   markInbound('order');
-  res.json({ status: 'success', status_changed: statusChanged, order: saved });
+  res.json({ status: 'success', event: ev, status_changed: statusChanged, notified, order: saved });
 });
 
-app.post('/api/sync/send-message', verifyCentralWebhookAuth, (req: Request, res: Response) => {
+app.post('/api/sync/send-message', verifyCentralWebhookAuth, async (req: Request, res: Response) => {
   if (!isPlainObject(req.body)) {
     res.status(400).json({ status: 'error', message: 'Invalid JSON body: expected a JSON object' });
     return;
   }
-  const phone = normalizePhone(parseFlexString(req.body.phone));
+  const phone = normalizePhone(parseFlexString(firstDefined(req.body, 'phone', 'customer_phone', 'wa_number')));
   const message = parseFlexString(req.body.message).trim();
   const imageUrl = parseFlexString(req.body.image_url).trim();
-  if (!phone || (!message && !imageUrl)) {
-    res.status(400).json({ status: 'error', message: 'phone and message (or image_url) are required' });
+  if (!phone || phone.length < 10) {
+    res.status(400).json({ status: 'error', message: 'Valid phone or customer_phone is required' });
     return;
   }
-  const previewText = imageUrl ? (message ? `${message}\n🖼️ ${imageUrl}` : `🖼️ ${imageUrl}`) : message;
-  appendChatRAM(phone, 'assistant', 'outgoing_ai', previewText);
-  pushLiveEvent(phone, previewText, 'outgoing_ai');
+  if (!message && !imageUrl) {
+    res.status(400).json({ status: 'error', message: 'message or image_url is required' });
+    return;
+  }
+  if (ramStore.whatsapp.status !== 'Connected') {
+    res.status(503).json({ status: 'error', message: 'WhatsApp not connected' });
+    return;
+  }
+
+  await paceOutboundSend(350);
+
+  let fallbackText = false;
+  let effectiveImageUrl = imageUrl;
+  if (imageUrl && !isSafeExternalHttpUrl(imageUrl)) {
+    if (message) {
+      effectiveImageUrl = '';
+      fallbackText = true;
+    } else {
+      res.status(400).json({ status: 'error', message: 'Invalid or unsafe image_url' });
+      return;
+    }
+  }
+
+  const liveText = effectiveImageUrl ? (message ? `${message}\n🖼️ ${effectiveImageUrl}` : `🖼️ ${effectiveImageUrl}`) : message;
+  const briefSummary = summarizeForRAMChat(message || '[Image sent]', 160);
+  if (briefSummary) {
+    appendChatRAM(phone, 'assistant', 'outgoing_ai', briefSummary);
+  }
+  pushLiveEvent(phone, liveText, 'outgoing_ai');
   markInbound('send_message');
-  res.json({ status: 'success', bot_mode: ramStore.botMode, message: 'Queued for WhatsApp delivery' });
+
+  const resp: Record<string, any> = {
+    status: 'success',
+    sent: true,
+    phone,
+    bot_mode: ramStore.botMode,
+  };
+  if (fallbackText) resp.fallback_text = true;
+  res.json(resp);
 });
 
 // =============================================================================

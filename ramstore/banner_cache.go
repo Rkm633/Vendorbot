@@ -1,14 +1,117 @@
 package ramstore
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 )
+
+// =============================================================================
+// SAFE EXTERNAL URL VALIDATOR (Blocks non-HTTP schemes, loopback, private & metadata IPs)
+// =============================================================================
+
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	// Block CGNAT 100.64.0.0/10 and AWS/GCP metadata 169.254.169.254
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
+		if ip4[0] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateExternalHTTPURL ensures a remote media/banner URL uses http(s) and does not target local/private/metadata hosts.
+func ValidateExternalHTTPURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return fmt.Errorf("empty url")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid url: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported url scheme %q", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return fmt.Errorf("url missing hostname")
+	}
+	if host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		host == "metadata.google.internal" ||
+		host == "metadata" {
+		return fmt.Errorf("blocked internal hostname %q", host)
+	}
+	if ip := net.ParseIP(host); ip != nil && isBlockedIP(ip) {
+		return fmt.Errorf("blocked non-public ip address")
+	}
+	return nil
+}
+
+// NewSafeHTTPClient returns an http.Client that validates redirects and blocks connections to private/loopback/metadata IPs.
+func NewSafeHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var safeAddr string
+			for _, ipAddr := range ips {
+				if isBlockedIP(ipAddr.IP) {
+					return nil, fmt.Errorf("blocked connection to non-public IP %s", ipAddr.IP.String())
+				}
+				if safeAddr == "" {
+					safeAddr = net.JoinHostPort(ipAddr.IP.String(), port)
+				}
+			}
+			if safeAddr == "" {
+				return nil, fmt.Errorf("no public IP resolved for %s", host)
+			}
+			return dialer.DialContext(ctx, network, safeAddr)
+		},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: timeout,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
+			}
+			return ValidateExternalHTTPURL(req.URL.String())
+		},
+	}
+}
 
 // =============================================================================
 // ULTRA-LOW-RAM BLANK BANNER RAW BYTES CACHE (Render Free Tier 512MB Safe)
@@ -139,13 +242,16 @@ func (c *blankBannerCache) GetOrFetchBytes(tpl BannerTemplate) ([]byte, error) {
 }
 
 func downloadCompressedBanner(bannerURL string) ([]byte, error) {
+	if err := ValidateExternalHTTPURL(bannerURL); err != nil {
+		return nil, fmt.Errorf("rejected unsafe banner url: %w", err)
+	}
 	req, err := http.NewRequest("GET", bannerURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "VendorWhatsAppBotNode/2.5")
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := NewSafeHTTPClient(15 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

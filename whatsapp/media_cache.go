@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"wa-server/ramstore"
 )
 
 type cachedMediaEntry struct {
@@ -64,7 +66,10 @@ func FetchImageWithThumbCache(imageURL string) ([]byte, []byte, string, error) {
 			return nil, nil, "", err
 		}
 	} else {
-		httpClient := &http.Client{Timeout: 12 * time.Second}
+		if valErr := ramstore.ValidateExternalHTTPURL(key); valErr != nil {
+			return nil, nil, "", fmt.Errorf("rejected unsafe image url: %w", valErr)
+		}
+		httpClient := ramstore.NewSafeHTTPClient(12 * time.Second)
 		resp, reqErr := httpClient.Get(key)
 		if reqErr != nil {
 			return nil, nil, "", reqErr

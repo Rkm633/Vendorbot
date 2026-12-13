@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -360,6 +361,39 @@ func markInboundReceived(section string) {
 	notifyDashboardSync(section)
 }
 
+// unwrapSyncEnvelope unwraps optional {"data": {...}} envelope while preserving sibling keys.
+func unwrapSyncEnvelope(bodyBytes []byte) (map[string]json.RawMessage, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &top); err != nil {
+		return nil, err
+	}
+	if dataRaw, ok := top["data"]; ok && len(dataRaw) > 0 && string(dataRaw) != "null" {
+		var inner map[string]json.RawMessage
+		if err := json.Unmarshal(dataRaw, &inner); err == nil && len(inner) > 0 {
+			merged := make(map[string]json.RawMessage, len(top)+len(inner))
+			for k, v := range top {
+				if k != "data" {
+					merged[k] = v
+				}
+			}
+			for k, v := range inner {
+				merged[k] = v
+			}
+			return merged, nil
+		}
+	}
+	return top, nil
+}
+
+func firstNonNullRaw(m map[string]json.RawMessage, keys ...string) (json.RawMessage, bool) {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && len(v) > 0 && strings.TrimSpace(string(v)) != "null" {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
 // SyncFullHandler accepts a full vendor state push from Central Brain Node into RAM.
 // Parses every top-level section independently so a malformed item in one section never blocks hydrating the rest.
 func SyncFullHandler(w http.ResponseWriter, r *http.Request) {
@@ -395,8 +429,9 @@ func SyncFullHandler(w http.ResponseWriter, r *http.Request) {
 
 	markInboundReceived("full")
 	resp := map[string]interface{}{
-		"status": "success",
-		"stats":  ramstore.Global.Stats(),
+		"status":   "success",
+		"bot_mode": ramstore.Global.GetBotMode(),
+		"stats":    ramstore.Global.Stats(),
 	}
 	if len(warnings) > 0 {
 		resp["warnings"] = warnings
@@ -404,7 +439,8 @@ func SyncFullHandler(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, 200, resp)
 }
 
-// SyncVendorHandler updates vendor profile, governance flags, AI multi-key pool, or payment config in RAM.
+// SyncVendorHandler merges ONLY the provided partial config slice(s) (vendor, ai, payment, vendor_management)
+// into RAM without overwriting untouched fields or invalidating the static AI prefix token cache.
 func SyncVendorHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		respondJSON(w, 405, map[string]string{"status": "error", "message": "Method not allowed"})
@@ -415,35 +451,85 @@ func SyncVendorHandler(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, 400, map[string]string{"status": "error", "message": "Failed to read request body: " + err.Error()})
 		return
 	}
-	decoded, warnings, err := ramstore.DecodeBootstrapPayload(bodyBytes)
+	sectionMap, err := unwrapSyncEnvelope(bodyBytes)
 	if err != nil {
 		respondJSON(w, 400, map[string]string{"status": "error", "message": "Invalid JSON body: " + err.Error()})
 		return
 	}
-	if decoded.BotMode != "" {
-		ramstore.Global.SetBotMode(decoded.BotMode)
-	}
-	if decoded.Vendor != nil {
-		ramstore.Global.UpdateVendor(*decoded.Vendor)
-	}
-	if decoded.AI != nil {
-		ramstore.Global.SetAI(*decoded.AI)
-	}
-	if decoded.Payment != nil {
-		ramstore.Global.SetPayment(*decoded.Payment)
-	}
-	if decoded.VendorManagement != nil {
-		newVendors := ramstore.Global.UpdateVendorManagement(*decoded.VendorManagement)
-		if len(newVendors) > 0 {
-			whatsapp.SendOnboardingWelcomesIfEnabled(newVendors)
+
+	var warnings []string
+	var slicesUpdated []string
+	systemPromptChanged := false
+
+	// 0. Optional bot_mode (top-level or inside vendor slice)
+	if bmRaw, ok := firstNonNullRaw(sectionMap, "bot_mode"); ok {
+		if m := ramstore.NormalizeBotMode(ramstore.ParseFlexString(bmRaw)); m != "" {
+			ramstore.Global.SetBotMode(m)
 		}
 	}
+
+	// Slice B: Vendor store profile / hours / holiday / delivery rules
+	if vRaw, ok := firstNonNullRaw(sectionMap, "vendor", "business", "store"); ok {
+		var vm map[string]json.RawMessage
+		if json.Unmarshal(vRaw, &vm) == nil {
+			if bmRaw, hasBM := firstNonNullRaw(vm, "bot_mode"); hasBM {
+				if m := ramstore.NormalizeBotMode(ramstore.ParseFlexString(bmRaw)); m != "" {
+					ramstore.Global.SetBotMode(m)
+				}
+			}
+		}
+		if err := ramstore.Global.MergeVendorPartialRaw(vRaw); err != nil {
+			warnings = append(warnings, err.Error())
+		} else {
+			slicesUpdated = append(slicesUpdated, "vendor")
+		}
+	}
+
+	// Slice A: AI provider / keys / model / temperature / system_prompt
+	if aiRaw, ok := firstNonNullRaw(sectionMap, "ai", "ai_config", "ai_settings"); ok {
+		changed, err := ramstore.Global.MergeAIPartialRaw(aiRaw)
+		if err != nil {
+			warnings = append(warnings, err.Error())
+		} else {
+			systemPromptChanged = changed
+			slicesUpdated = append(slicesUpdated, "ai")
+		}
+	}
+
+	// Slice C: Payment / UPI / Paytm MID / Universal QR Banner template
+	payRaw, hasPay := firstNonNullRaw(sectionMap, "payment", "payment_config", "payment_settings")
+	topBannerRaw, hasTopBanner := firstNonNullRaw(sectionMap, "banner_template")
+	topBannerURLRaw, hasTopBannerURL := firstNonNullRaw(sectionMap, "universal_qr_banner_url", "qr_banner_url")
+	if hasPay || hasTopBanner || hasTopBannerURL {
+		if err := ramstore.Global.MergePaymentPartialRaw(payRaw, topBannerRaw, topBannerURLRaw); err != nil {
+			warnings = append(warnings, err.Error())
+		} else {
+			slicesUpdated = append(slicesUpdated, "payment")
+		}
+	}
+
+	// Slice D: Admin Bot vendor_management (settings, owner_payment_gateway, subscription_plans, managed_vendors)
+	if vmRaw, ok := firstNonNullRaw(sectionMap, "vendor_management"); ok {
+		newVendors, vmWarnings, err := ramstore.Global.MergeVendorManagementPartialRaw(vmRaw)
+		if err != nil {
+			warnings = append(warnings, err.Error())
+		} else {
+			slicesUpdated = append(slicesUpdated, "vendor_management")
+			warnings = append(warnings, vmWarnings...)
+			if len(newVendors) > 0 {
+				whatsapp.SendOnboardingWelcomesIfEnabled(newVendors)
+			}
+		}
+	}
+
 	markInboundReceived("vendor")
 	resp := map[string]interface{}{
-		"status":   "success",
-		"bot_mode": ramstore.Global.GetBotMode(),
-		"message":  "Vendor configuration synced to RAM",
-		"stats":    ramstore.Global.Stats(),
+		"status":                "success",
+		"bot_mode":              ramstore.Global.GetBotMode(),
+		"slices_updated":        slicesUpdated,
+		"system_prompt_changed": systemPromptChanged,
+		"message":               "Vendor configuration slice(s) merged into RAM",
+		"stats":                 ramstore.Global.Stats(),
 	}
 	if len(warnings) > 0 {
 		resp["warnings"] = warnings
@@ -491,6 +577,9 @@ func SyncProductsHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		singleProd = &p
+		if productID == "" && p.ID != "" {
+			productID = p.ID
+		}
 	}
 
 	switch action {
@@ -524,7 +613,7 @@ func SyncProductsHandler(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, 200, resp)
 }
 
-// SyncCustomerHandler stores new/updated website customer details & addresses directly into RAM.
+// SyncCustomerHandler handles customer CRM upsert, phone re-keying (original_phone -> phone), and silent delete in RAM.
 func SyncCustomerHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		respondJSON(w, 405, map[string]string{"status": "error", "message": "Method not allowed"})
@@ -540,10 +629,52 @@ func SyncCustomerHandler(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, 400, map[string]string{"status": "error", "message": "Invalid JSON body: " + err.Error()})
 		return
 	}
+
+	action := strings.ToLower(strings.TrimSpace(ramstore.ParseFlexString(rawMap["action"])))
+	if action == "" {
+		action = "upsert"
+	}
+
 	targetRaw := json.RawMessage(bodyBytes)
+	var nestedMap map[string]json.RawMessage
 	if cRaw, ok := rawMap["customer"]; ok && len(cRaw) > 0 && string(cRaw) != "null" {
 		targetRaw = cRaw
+		_ = json.Unmarshal(cRaw, &nestedMap)
 	}
+
+	extractField := func(keys ...string) string {
+		if nestedMap != nil {
+			if r, ok := firstNonNullRaw(nestedMap, keys...); ok {
+				if v := ramstore.ParseFlexString(r); v != "" {
+					return v
+				}
+			}
+		}
+		if r, ok := firstNonNullRaw(rawMap, keys...); ok {
+			return ramstore.ParseFlexString(r)
+		}
+		return ""
+	}
+
+	// Silent delete: evict customer profile, active cart, and short RAM chat context. Never send WhatsApp.
+	if action == "delete" {
+		phone := extractField("phone", "wa_number", "customer_phone", "original_phone", "mobile")
+		cleanPhone := ramstore.NormalizePhone(phone)
+		if cleanPhone == "" {
+			respondJSON(w, 400, map[string]string{"status": "error", "message": "customer phone is required for delete"})
+			return
+		}
+		deleted := ramstore.Global.DeleteCustomer(cleanPhone)
+		markInboundReceived("customer")
+		respondJSON(w, 200, map[string]interface{}{
+			"status":  "success",
+			"action":  "delete",
+			"deleted": deleted,
+			"phone":   cleanPhone,
+		})
+		return
+	}
+
 	target, err := ramstore.DecodeCustomer(targetRaw)
 	if err != nil || target == nil {
 		msg := "Invalid customer JSON"
@@ -553,18 +684,35 @@ func SyncCustomerHandler(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, 400, map[string]string{"status": "error", "message": msg})
 		return
 	}
+	if strings.TrimSpace(target.WANumber) == "" {
+		target.WANumber = extractField("phone", "wa_number", "customer_phone", "mobile")
+	}
+	if ramstore.NormalizePhone(target.WANumber) == "" {
+		respondJSON(w, 400, map[string]string{"status": "error", "message": "customer phone / wa_number is required"})
+		return
+	}
 	if target.Source == "" {
 		target.Source = "website"
 	}
+
+	// Re-key customer profile, active cart & RAM chat history if phone number was changed in Central CRM
+	originalPhone := extractField("original_phone", "old_phone", "previous_phone")
+	rekeyed := false
+	if originalPhone != "" && ramstore.NormalizePhone(originalPhone) != ramstore.NormalizePhone(target.WANumber) {
+		rekeyed = ramstore.Global.RekeyCustomer(originalPhone, target.WANumber)
+	}
+
 	saved := ramstore.Global.UpsertCustomer(target)
 	markInboundReceived("customer")
 	respondJSON(w, 200, map[string]interface{}{
 		"status":   "success",
+		"action":   action,
+		"rekeyed":  rekeyed,
 		"customer": saved,
 	})
 }
 
-// SyncCartHandler syncs website customer cart changes (including numeric/string product IDs & variant details) into RAM.
+// SyncCartHandler silently syncs live storefront customer cart changes (supporting both nested cart:{items} and top-level items) into RAM.
 func SyncCartHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		respondJSON(w, 405, map[string]string{"status": "error", "message": "Method not allowed"})
@@ -594,7 +742,32 @@ func SyncCartHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	replaceAll := ramstore.ParseFlexBool(rawMap["replace"], true)
-	items, warnings := ramstore.DecodeCartItems(rawMap["items"])
+	var itemsRaw json.RawMessage
+
+	// Support Central Node nested format: { "customer_phone": "...", "cart": { "items": [...], "total_amount": 499 } }
+	if cartRaw, ok := firstNonNullRaw(rawMap, "cart"); ok {
+		trimmed := strings.TrimSpace(string(cartRaw))
+		if strings.HasPrefix(trimmed, "{") {
+			var cartMap map[string]json.RawMessage
+			if json.Unmarshal(cartRaw, &cartMap) == nil {
+				if rItems, hasItems := firstNonNullRaw(cartMap, "items", "cart_items"); hasItems {
+					itemsRaw = rItems
+				}
+				if rRep, hasRep := firstNonNullRaw(cartMap, "replace"); hasRep {
+					replaceAll = ramstore.ParseFlexBool(rRep, replaceAll)
+				}
+			}
+		} else if strings.HasPrefix(trimmed, "[") {
+			itemsRaw = cartRaw
+		}
+	}
+	if len(itemsRaw) == 0 {
+		if rItems, ok := firstNonNullRaw(rawMap, "items", "cart_items"); ok {
+			itemsRaw = rItems
+		}
+	}
+
+	items, warnings := ramstore.DecodeCartItems(itemsRaw)
 	for i := range items {
 		if items[i].Source == "" {
 			items[i].Source = "website"
@@ -621,8 +794,9 @@ func SyncCartHandler(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, 200, resp)
 }
 
-// SyncOrderHandler receives website order creations or authoritative delivery partner fulfillment status updates from Central Brain Node.
-// Updates RAM authoritatively (preventing stale bot state from overwriting Central status) and pushes live WhatsApp alerts.
+// SyncOrderHandler receives full order lifecycle, edit, and delete pushes from Central Brain Node.
+// Enforces strict notify_whatsapp anti-duplicate rules, verbatim custom_message/whatsapp_message delivery,
+// silent order.deleted cache eviction, and immediate Paytm poller cancellation.
 func SyncOrderHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		respondJSON(w, 405, map[string]string{"status": "error", "message": "Method not allowed"})
@@ -640,12 +814,45 @@ func SyncOrderHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	eventName := ramstore.ParseFlexString(rawMap["event"])
+	ev := strings.ToLower(strings.TrimSpace(eventName))
 	notifyPtr := ramstore.ParseFlexBoolPtr(rawMap["notify_whatsapp"])
 
-	orderRaw := json.RawMessage(bodyBytes)
-	if oRaw, ok := rawMap["order"]; ok && len(oRaw) > 0 && string(oRaw) != "null" {
-		orderRaw = oRaw
+	topOrderID := ramstore.ParseFlexString(rawMap["order_id"])
+	if topOrderID == "" {
+		topOrderID = ramstore.ParseFlexString(rawMap["id"])
 	}
+
+	var orderMap map[string]json.RawMessage
+	orderRaw := json.RawMessage(bodyBytes)
+	if oRaw, ok := rawMap["order"]; ok && len(oRaw) > 0 && strings.TrimSpace(string(oRaw)) != "null" {
+		orderRaw = oRaw
+		_ = json.Unmarshal(oRaw, &orderMap)
+	}
+
+	// 1. Handle event == "order.deleted": silent RAM eviction + stop poller, NEVER send WhatsApp.
+	if ev == "order.deleted" {
+		delID := topOrderID
+		if delID == "" && orderMap != nil {
+			if rID, ok := firstNonNullRaw(orderMap, "order_id", "id"); ok {
+				delID = ramstore.ParseFlexString(rID)
+			}
+		}
+		if strings.TrimSpace(delID) == "" {
+			respondJSON(w, 400, map[string]string{"status": "error", "message": "order_id is required for order.deleted"})
+			return
+		}
+		whatsapp.StopPaymentVerificationPoller(delID)
+		deleted := ramstore.Global.DeleteOrder(delID)
+		markInboundReceived("order")
+		respondJSON(w, 200, map[string]interface{}{
+			"status":   "success",
+			"event":    "order.deleted",
+			"deleted":  deleted,
+			"order_id": delID,
+		})
+		return
+	}
+
 	ord, err := ramstore.DecodeOrder(orderRaw)
 	if err != nil || ord == nil {
 		msg := "Invalid order JSON"
@@ -655,6 +862,9 @@ func SyncOrderHandler(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, 400, map[string]string{"status": "error", "message": msg})
 		return
 	}
+	if strings.TrimSpace(ord.OrderID) == "" && topOrderID != "" {
+		ord.OrderID = topOrderID
+	}
 	if strings.TrimSpace(ord.OrderID) == "" {
 		respondJSON(w, 400, map[string]string{"status": "error", "message": "order_id is required"})
 		return
@@ -663,7 +873,19 @@ func SyncOrderHandler(w http.ResponseWriter, r *http.Request) {
 		ord.Source = "website"
 	}
 
-	// Central Node is strictly authoritative for order fulfillment status & delivery partner fields
+	// Extract optional verbatim WhatsApp message override from Central Node
+	customMsg := ramstore.ParseFlexString(rawMap["whatsapp_message"])
+	if customMsg == "" {
+		customMsg = ramstore.ParseFlexString(rawMap["custom_message"])
+	}
+	if customMsg == "" && orderMap != nil {
+		if rMsg, ok := firstNonNullRaw(orderMap, "whatsapp_message", "custom_message"); ok {
+			customMsg = ramstore.ParseFlexString(rMsg)
+		}
+	}
+	customMsg = strings.TrimSpace(customMsg)
+
+	// Central Node is strictly authoritative for order fulfillment status, edits & delivery partner fields
 	saved, statusChanged := ramstore.Global.UpsertOrderFromCentral(ord)
 	if saved != nil && saved.CustomerPhone != "" {
 		ramstore.Global.UpsertCustomer(&ramstore.Customer{
@@ -675,79 +897,102 @@ func SyncOrderHandler(w http.ResponseWriter, r *http.Request) {
 			LastOrderDetails: fmt.Sprintf("Order #%s (₹%.2f • %s)", saved.OrderID, saved.TotalAmount, saved.OrderStatus),
 			Source:           saved.Source,
 		})
-		if strings.EqualFold(eventName, "order.created") || strings.EqualFold(saved.OrderStatus, "CONFIRMED") {
+		if ev == "order.created" || ev == "order.paid" || ev == "order.confirmed" || strings.EqualFold(saved.OrderStatus, "CONFIRMED") {
 			ramstore.Global.ClearCart(saved.CustomerPhone)
 		}
 	}
 
 	markInboundReceived("order")
 
-	// Notify customer on WhatsApp when Central Brain confirms an order / verifies payment OR updates delivery status
-	ev := strings.ToLower(strings.TrimSpace(eventName))
-	isPaidOrConfirmedPush := ev == "order.paid" || ev == "order.confirmed" ||
+	isPaidOrConfirmedEvent := ev == "order.paid" || ev == "order.confirmed"
+	isPaidOrConfirmedState := isPaidOrConfirmedEvent ||
 		(saved != nil && (strings.EqualFold(saved.PaymentStatus, "PAID") || strings.EqualFold(saved.OrderStatus, "CONFIRMED")))
-	isCancelledPush := ev == "order.cancelled" ||
-		(saved != nil && (strings.EqualFold(saved.OrderStatus, "CANCELLED") || strings.EqualFold(saved.PaymentStatus, "CANCELLED")))
+	isTerminalNegative := ev == "order.cancelled" || ev == "order.rejected" ||
+		(saved != nil && (strings.EqualFold(saved.OrderStatus, "CANCELLED") || strings.EqualFold(saved.OrderStatus, "REJECTED") ||
+			strings.EqualFold(saved.PaymentStatus, "CANCELLED") || strings.EqualFold(saved.PaymentStatus, "FAILED")))
 
-	// Stop any active 3-second payment polling loop when order.paid / order.confirmed / cancelled arrives
-	if saved != nil && (isPaidOrConfirmedPush || isCancelledPush) {
+	// Immediately stop any active 3-second local payment poller on paid/confirmed/cancelled/rejected
+	if saved != nil && (isPaidOrConfirmedState || isTerminalNegative) {
 		whatsapp.StopPaymentVerificationPoller(saved.OrderID)
 	}
-
-	isFinalConfirmation := ev == "order.created" || isPaidOrConfirmedPush
 
 	// Extract optional txn_id from webhook body or nested order object
 	txnID := ramstore.ParseFlexString(rawMap["txn_id"])
 	if txnID == "" {
 		txnID = ramstore.ParseFlexString(rawMap["transaction_id"])
 	}
-	if txnID == "" {
-		if oRaw, ok := rawMap["order"]; ok && len(oRaw) > 0 {
-			var ordMap map[string]json.RawMessage
-			if json.Unmarshal(oRaw, &ordMap) == nil {
-				txnID = ramstore.ParseFlexString(ordMap["txn_id"])
-				if txnID == "" {
-					txnID = ramstore.ParseFlexString(ordMap["transaction_id"])
-				}
-			}
+	if txnID == "" && saved != nil && saved.TxnID != "" {
+		txnID = saved.TxnID
+	}
+	if txnID == "" && orderMap != nil {
+		if rTx, ok := firstNonNullRaw(orderMap, "txn_id", "transaction_id", "utr"); ok {
+			txnID = ramstore.ParseFlexString(rTx)
 		}
 	}
 
+	notified := false
 	if saved != nil && saved.CustomerPhone != "" {
 		vendorUser := ramstore.Global.GetVendor().Username
-		if ev == "order.paid" || ev == "order.confirmed" {
+		if isPaidOrConfirmedEvent {
 			_ = whatsapp.SetCustomerState(vendorUser, saved.CustomerPhone, "ORDER_CONFIRMED")
 			if strings.EqualFold(saved.PaymentStatus, "PAID") || ev == "order.paid" {
 				_ = whatsapp.SetCustomerPaymentStatus(vendorUser, saved.CustomerPhone, "PAID")
 			}
 			_ = whatsapp.SetCustomerCurrentOrderID(vendorUser, saved.CustomerPhone, "")
 			ramstore.Global.ClearCart(saved.CustomerPhone)
+		}
 
-			// Strict deduplication: only send WhatsApp confirmation if notify_whatsapp === true
-			// AND order_id is NOT already in notifiedPaidOrders
-			if notifyPtr != nil && *notifyPtr && whatsapp.MarkOrderPaidNotifiedOnce(saved.OrderID) {
-				go func(o *ramstore.Order, tx string) {
-					whatsapp.SendPaidOrderConfirmationWhatsApp(o.OrderID, o.CustomerPhone, o.CustomerName, o.DeliveryAddress, tx, o.TotalAmount)
-				}(saved, txnID)
-			}
+		// STRICT ANTI-DUPLICATE & notify_whatsapp RULE:
+		// - If notify_whatsapp is explicitly false -> NEVER send WhatsApp.
+		// - For order.updated -> ONLY send if notify_whatsapp == true.
+		// - For order.paid / order.confirmed -> ONLY send if notify_whatsapp == true AND dedup gate passes.
+		// - For other events -> follow notify_whatsapp when provided; otherwise notify only on status change or order.created.
+		shouldNotify := false
+		if notifyPtr != nil {
+			shouldNotify = *notifyPtr
+		} else if ev == "order.updated" || isPaidOrConfirmedEvent {
+			shouldNotify = false
 		} else {
-			shouldNotify := statusChanged || isFinalConfirmation
-			if notifyPtr != nil {
-				shouldNotify = *notifyPtr
+			shouldNotify = statusChanged || ev == "order.created"
+		}
+
+		if shouldNotify {
+			// Apply strict paid/confirmed deduplication so local poller + webhook never double-send receipts
+			canSend := true
+			if isPaidOrConfirmedEvent || ev == "order.created" {
+				canSend = whatsapp.MarkOrderPaidNotifiedOnce(saved.OrderID)
 			}
-			if shouldNotify {
-				if isFinalConfirmation {
+			if canSend {
+				notified = true
+				if customMsg != "" {
+					// Send Central Node's custom_message / whatsapp_message VERBATIM
+					go func(phone, msg, vUser string) {
+						client := whatsapp.GetAnyLoggedInClient()
+						if client == nil {
+							return
+						}
+						whatsapp.WaitOutboundSendPace()
+						if err := whatsapp.SendMessage(client, phone, msg); err != nil {
+							log.Printf("⚠️ [/api/sync/order] Failed sending verbatim WhatsApp alert to %s: %v", phone, err)
+							return
+						}
+						whatsapp.PushToLiveChat(vUser, phone, msg, "outgoing_ai")
+						summary := whatsapp.SummarizeForRAMChat(msg, 160)
+						if summary != "" {
+							whatsapp.SaveCustomerChatAndPrune(vUser, phone, "assistant", summary)
+						}
+					}(saved.CustomerPhone, customMsg, vendorUser)
+				} else if isPaidOrConfirmedEvent {
+					go func(o *ramstore.Order, tx string) {
+						whatsapp.SendPaidOrderConfirmationWhatsApp(o.OrderID, o.CustomerPhone, o.CustomerName, o.DeliveryAddress, tx, o.TotalAmount)
+					}(saved, txnID)
+				} else if ev == "order.created" {
 					_ = whatsapp.SetCustomerState(vendorUser, saved.CustomerPhone, "ORDER_CONFIRMED")
-					if strings.EqualFold(saved.PaymentStatus, "PAID") {
-						_ = whatsapp.SetCustomerPaymentStatus(vendorUser, saved.CustomerPhone, "PAID")
-					}
 					_ = whatsapp.SetCustomerCurrentOrderID(vendorUser, saved.CustomerPhone, "")
 					ramstore.Global.ClearCart(saved.CustomerPhone)
-					if whatsapp.MarkOrderPaidNotifiedOnce(saved.OrderID) {
-						go func(o *ramstore.Order) {
-							_ = whatsapp.TriggerWebOrderConfirmationPush(vendorUser, o.CustomerPhone, o.OrderID, o.TotalAmount)
-						}(saved)
-					}
+					go func(o *ramstore.Order) {
+						_ = whatsapp.TriggerWebOrderConfirmationPush(vendorUser, o.CustomerPhone, o.OrderID, o.TotalAmount)
+					}(saved)
 				} else if saved.OrderStatus != "" {
 					go func(o *ramstore.Order) {
 						_ = whatsapp.SendOrderStatusUpdateWhatsApp(vendorUser, o.JID, o.CustomerPhone, o.OrderID, o.OrderStatus)
@@ -759,48 +1004,89 @@ func SyncOrderHandler(w http.ResponseWriter, r *http.Request) {
 
 	respondJSON(w, 200, map[string]interface{}{
 		"status":         "success",
+		"event":          ev,
 		"status_changed": statusChanged,
+		"notified":       notified,
 		"order":          saved,
 	})
 }
 
-// SyncSendMessageHandler lets Central Brain Node send an automated WhatsApp message/image via this vendor bot.
+// SyncSendMessageHandler lets Central Brain Node send direct WhatsApp alerts, broadcasts, or Admin renewal/approval alerts.
+// Supports phone or customer_phone, safe image URL validation with automatic text fallback, gentle burst pacing,
+// 503 when disconnected, and brief 1-line RAM chat context without polluting the AI system prompt.
 func SyncSendMessageHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		respondJSON(w, 405, map[string]string{"status": "error", "message": "Method not allowed"})
 		return
 	}
 	var req struct {
-		Phone    string `json:"phone"`
-		Message  string `json:"message"`
-		ImageURL string `json:"image_url"`
+		Phone         string `json:"phone"`
+		CustomerPhone string `json:"customer_phone"`
+		WANumber      string `json:"wa_number"`
+		Message       string `json:"message"`
+		ImageURL      string `json:"image_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&req); err != nil {
 		respondJSON(w, 400, map[string]string{"status": "error", "message": "Invalid JSON body: " + err.Error()})
 		return
 	}
-	if strings.TrimSpace(req.Phone) == "" {
-		respondJSON(w, 400, map[string]string{"status": "error", "message": "phone is required"})
-		return
+
+	rawPhone := strings.TrimSpace(req.Phone)
+	if rawPhone == "" {
+		rawPhone = strings.TrimSpace(req.CustomerPhone)
 	}
-	if strings.TrimSpace(req.Message) == "" && strings.TrimSpace(req.ImageURL) == "" {
-		respondJSON(w, 400, map[string]string{"status": "error", "message": "message or image_url is required"})
-		return
+	if rawPhone == "" {
+		rawPhone = strings.TrimSpace(req.WANumber)
 	}
-	client := whatsapp.GetAnyLoggedInClient()
-	if client == nil {
-		respondJSON(w, 503, map[string]string{"status": "error", "message": "WhatsApp device is not connected"})
+	normalizedPhone := ramstore.NormalizePhone(rawPhone)
+	if len(normalizedPhone) < 10 {
+		respondJSON(w, 400, map[string]string{"status": "error", "message": "Valid phone or customer_phone is required"})
 		return
 	}
 
-	var err error
-	if strings.TrimSpace(req.ImageURL) != "" {
-		err = whatsapp.SendImageFromURL(client, req.Phone, strings.TrimSpace(req.ImageURL), req.Message)
-	} else {
-		err = whatsapp.SendMessage(client, req.Phone, req.Message)
+	msgText := strings.TrimSpace(req.Message)
+	imgURL := strings.TrimSpace(req.ImageURL)
+	if msgText == "" && imgURL == "" {
+		respondJSON(w, 400, map[string]string{"status": "error", "message": "message or image_url is required"})
+		return
 	}
-	if err != nil {
-		respondJSON(w, 500, map[string]string{"status": "error", "message": err.Error()})
+
+	client := whatsapp.GetAnyLoggedInClient()
+	if client == nil || !client.IsLoggedIn() {
+		respondJSON(w, 503, map[string]string{"status": "error", "message": "WhatsApp not connected"})
+		return
+	}
+	if err := whatsapp.EnsureConnected(client); err != nil {
+		respondJSON(w, 503, map[string]string{"status": "error", "message": "WhatsApp not connected"})
+		return
+	}
+
+	// Gentle serialized pacing for broadcast bursts so WhatsApp rate limits are never triggered
+	whatsapp.WaitOutboundSendPace()
+
+	var sendErr error
+	fallbackText := false
+	if imgURL != "" {
+		if valErr := ramstore.ValidateExternalHTTPURL(imgURL); valErr != nil {
+			sendErr = valErr
+		} else {
+			sendErr = whatsapp.SendImageFromURL(client, normalizedPhone, imgURL, msgText)
+		}
+		if sendErr != nil {
+			log.Printf("⚠️ [/api/sync/send-message] Image delivery failed for %s (%v); falling back to text", normalizedPhone, sendErr)
+			if msgText != "" {
+				sendErr = whatsapp.SendMessage(client, normalizedPhone, msgText)
+				if sendErr == nil {
+					fallbackText = true
+				}
+			}
+		}
+	} else {
+		sendErr = whatsapp.SendMessage(client, normalizedPhone, msgText)
+	}
+
+	if sendErr != nil {
+		respondJSON(w, 502, map[string]string{"status": "error", "message": sendErr.Error()})
 		return
 	}
 
@@ -808,17 +1094,27 @@ func SyncSendMessageHandler(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(vendorUser) == "" {
 		vendorUser = ramstore.Global.GetBotMode()
 	}
-	logMsg := strings.TrimSpace(req.Message)
-	if logMsg == "" && strings.TrimSpace(req.ImageURL) != "" {
-		logMsg = "[Image sent]"
+	liveLog := msgText
+	if liveLog == "" && imgURL != "" {
+		liveLog = "[Image sent]"
 	}
-	whatsapp.PushToLiveChat(vendorUser, req.Phone, logMsg, "outgoing_ai")
-	go whatsapp.SaveCustomerChatAndPrune(vendorUser, req.Phone, "assistant", logMsg)
+	whatsapp.PushToLiveChat(vendorUser, normalizedPhone, liveLog, "outgoing_ai")
+
+	// Store ONLY a brief 1-line summary in the customer's 10-message RAM window (never alter AI system prompt)
+	briefSummary := whatsapp.SummarizeForRAMChat(liveLog, 160)
+	if briefSummary != "" {
+		go whatsapp.SaveCustomerChatAndPrune(vendorUser, normalizedPhone, "assistant", briefSummary)
+	}
 	markInboundReceived("send_message")
 
-	respondJSON(w, 200, map[string]interface{}{
+	resp := map[string]interface{}{
 		"status":   "success",
+		"sent":     true,
+		"phone":    normalizedPhone,
 		"bot_mode": ramstore.Global.GetBotMode(),
-		"message":  "Delivered via WhatsApp",
-	})
+	}
+	if fallbackText {
+		resp["fallback_text"] = true
+	}
+	respondJSON(w, 200, resp)
 }

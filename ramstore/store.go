@@ -1,6 +1,7 @@
 package ramstore
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -515,13 +516,14 @@ type Order struct {
 	TxnID                string     `json:"txn_id,omitempty"`
 	PaymentLink          string     `json:"payment_link,omitempty"`
 	PaymentQRURL         string     `json:"payment_qr_url,omitempty"`
-	DeliveryPartnerName  string     `json:"delivery_partner_name,omitempty"`
-	DeliveryPartnerPhone string     `json:"delivery_partner_phone,omitempty"`
-	DeliveryOTP          string     `json:"delivery_otp,omitempty"`
-	EstimatedDelivery    string     `json:"estimated_delivery,omitempty"`
-	StatusUpdatedBy      string     `json:"status_updated_by,omitempty"`
-	CreatedAt            time.Time  `json:"created_at"`
-	UpdatedAt            time.Time  `json:"updated_at"`
+	DeliveryPartnerName    string     `json:"delivery_partner_name,omitempty"`
+	DeliveryPartnerPhone   string     `json:"delivery_partner_phone,omitempty"`
+	DeliveryPartnerVehicle string     `json:"delivery_partner_vehicle,omitempty"`
+	DeliveryOTP            string     `json:"delivery_otp,omitempty"`
+	EstimatedDelivery      string     `json:"estimated_delivery,omitempty"`
+	StatusUpdatedBy        string     `json:"status_updated_by,omitempty"`
+	CreatedAt              time.Time  `json:"created_at"`
+	UpdatedAt              time.Time  `json:"updated_at"`
 }
 
 // ChatRecord holds a single message in the per-customer sliding window (max 10 messages).
@@ -1243,6 +1245,473 @@ func (s *Store) SetPayment(p PaymentConfig) {
 	GlobalBannerCache.SyncAsync(bannerTpl)
 }
 
+// MergeVendorPartialRaw merges ONLY keys explicitly present in raw JSON into s.vendor,
+// guaranteeing partial /api/sync/vendor updates never clobber untouched fields or booleans.
+func (s *Store) MergeVendorPartialRaw(raw json.RawMessage) error {
+	if isNullOrEmpty(raw) {
+		return nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return fmt.Errorf("vendor section is not a JSON object: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if r, ok := firstRaw(m, "vendor_id", "id"); ok {
+		s.vendor.VendorID = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "username", "user_name", "handle"); ok {
+		s.vendor.Username = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "business_name", "store_name", "shop_name", "name"); ok {
+		s.vendor.BusinessName = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "business_type", "category", "store_type"); ok {
+		s.vendor.BusinessType = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "language", "response_language", "bot_language"); ok {
+		s.vendor.Language = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "store_policies", "policies", "policy"); ok {
+		s.vendor.StorePolicies = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "store_slug", "slug"); ok {
+		s.vendor.StoreSlug = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "store_url", "website_url", "shop_url"); ok {
+		s.vendor.StoreURL = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "mall_url", "marketplace_url"); ok {
+		s.vendor.MallURL = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "notification_phone", "owner_phone", "phone", "whatsapp_phone"); ok {
+		s.vendor.NotificationPhone = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "latitude", "lat"); ok {
+		s.vendor.Latitude = ParseFlexFloat(r)
+	}
+	if r, ok := firstRaw(m, "longitude", "lng", "lon"); ok {
+		s.vendor.Longitude = ParseFlexFloat(r)
+	}
+	if r, ok := firstRaw(m, "max_delivery_radius_km", "delivery_radius_km"); ok {
+		s.vendor.MaxDeliveryRadiusKM = ParseFlexFloat(r)
+	}
+	if r, ok := firstRaw(m, "free_delivery_radius_km"); ok {
+		s.vendor.FreeDeliveryRadiusKM = ParseFlexFloat(r)
+	}
+	if r, ok := firstRaw(m, "delivery_charge_amount", "delivery_charge", "delivery_fee"); ok {
+		s.vendor.DeliveryChargeAmount = ParseFlexFloat(r)
+	}
+	if r, ok := firstRaw(m, "require_customer_location"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			s.vendor.RequireCustomerLocation = *b
+		}
+	}
+	if r, ok := firstRaw(m, "allow_cod", "cod_enabled"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			s.vendor.AllowCOD = *b
+		}
+	}
+	if r, ok := firstRaw(m, "is_open", "store_open"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			s.vendor.IsOpen = b
+		}
+	}
+	if r, ok := firstRaw(m, "holiday_mode", "is_holiday"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			s.vendor.HolidayMode = *b
+		}
+	}
+	if r, ok := firstRaw(m, "holiday_message"); ok {
+		s.vendor.HolidayMessage = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "operating_hours", "timings", "store_hours"); ok {
+		s.vendor.OperatingHours = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "next_open_time"); ok {
+		s.vendor.NextOpenTime = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "min_order_amount", "minimum_order_amount", "min_order"); ok {
+		s.vendor.MinOrderAmount = ParseFlexFloat(r)
+	}
+	if r, ok := firstRaw(m, "estimated_delivery_time", "delivery_eta", "eta"); ok {
+		s.vendor.EstimatedDeliveryTime = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "subscription_active", "subscription_valid"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			s.vendor.SubscriptionActive = b
+		}
+	}
+	if r, ok := firstRaw(m, "subscription_valid_until", "subscription_expires_at"); ok {
+		s.vendor.SubscriptionValidUntil = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "admin_ai_auto_reply_allowed", "admin_ai_allowed", "auto_reply_enabled"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			s.vendor.AdminAIAutoReplyAllowed = b
+		}
+	}
+	if r, ok := firstRaw(m, "admin_pause_reason"); ok {
+		s.vendor.AdminPauseReason = ParseFlexString(r)
+	}
+	return nil
+}
+
+// MergeAIPartialRaw merges ONLY keys explicitly present in raw JSON into s.ai.
+// Crucially, s.ai.SystemPrompt is NEVER overwritten unless system_prompt was explicitly included,
+// preserving the static AI prefix token cache across API key / temperature / auto_reply updates.
+func (s *Store) MergeAIPartialRaw(raw json.RawMessage) (systemPromptChanged bool, err error) {
+	if isNullOrEmpty(raw) {
+		return false, nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false, fmt.Errorf("ai section is not a JSON object: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if r, ok := firstRaw(m, "provider", "ai_provider"); ok {
+		s.ai.Provider = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "api_key", "ai_api_key", "primary_api_key"); ok {
+		s.ai.APIKey = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "api_keys"); ok {
+		s.ai.APIKeys = ParseFlexStringSlice(r)
+	}
+	if r, ok := firstRaw(m, "backup_api_keys", "fallback_api_keys"); ok {
+		s.ai.BackupAPIKeys = ParseFlexStringSlice(r)
+	}
+	if r, ok := firstRaw(m, "model", "ai_model"); ok {
+		s.ai.Model = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "temperature", "ai_temperature"); ok {
+		if temp := ParseFlexFloat(r); temp > 0 {
+			s.ai.Temperature = temp
+		}
+	}
+	if r, ok := firstRaw(m, "system_prompt", "prompt", "instructions"); ok {
+		nextPrompt := ParseFlexString(r)
+		if nextPrompt != s.ai.SystemPrompt {
+			s.ai.SystemPrompt = nextPrompt
+			systemPromptChanged = true
+		}
+	}
+	if r, ok := firstRaw(m, "store_policies", "policies", "policy"); ok {
+		s.ai.StorePolicies = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "auto_reply", "ai_auto_reply", "enabled"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			s.ai.AutoReply = *b
+		}
+	}
+	if r, ok := firstRaw(m, "import_catalog", "import_catalog_details"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			s.ai.ImportCatalog = *b
+		}
+	}
+	return systemPromptChanged, nil
+}
+
+// MergePaymentPartialRaw merges ONLY keys explicitly present in raw JSON into s.payment
+// and re-syncs the blank Universal QR Banner cache whenever banner_url or updated_at changed.
+func (s *Store) MergePaymentPartialRaw(raw json.RawMessage, topBannerRaw json.RawMessage, topBannerURLRaw json.RawMessage) error {
+	var m map[string]json.RawMessage
+	if !isNullOrEmpty(raw) {
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return fmt.Errorf("payment section is not a JSON object: %w", err)
+		}
+	} else {
+		m = map[string]json.RawMessage{}
+	}
+
+	s.mu.Lock()
+	p := s.payment
+
+	if r, ok := firstRaw(m, "enabled", "online_payment_enabled", "is_enabled", "active"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			p.Enabled = *b
+		}
+	}
+	if r, ok := firstRaw(m, "gateway", "provider", "payment_gateway"); ok {
+		p.Gateway = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "merchant_phone", "phone"); ok {
+		p.MerchantPhone = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "upi_id", "paytm_vpa", "vpa"); ok {
+		vpa := ParseFlexString(r)
+		p.UPIID = vpa
+		if _, hasMVPA := firstRaw(m, "merchant_vpa"); !hasMVPA {
+			p.MerchantVPA = vpa
+		}
+	}
+	if r, ok := firstRaw(m, "merchant_vpa"); ok {
+		vpa := ParseFlexString(r)
+		p.MerchantVPA = vpa
+		if _, hasUPI := firstRaw(m, "upi_id"); !hasUPI {
+			p.UPIID = vpa
+		}
+	}
+	if r, ok := firstRaw(m, "paytm_mid", "mid", "merchant_id"); ok {
+		p.PaytmMID = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "payee_name", "merchant_name", "upi_name"); ok {
+		p.PayeeName = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "qr_worker_base_url"); ok {
+		if v := ParseFlexString(r); v != "" {
+			p.QRWorkerBaseURL = v
+		}
+	}
+	if r, ok := firstRaw(m, "qr_generator_url"); ok {
+		if v := ParseFlexString(r); v != "" {
+			p.QRGeneratorURL = v
+		}
+	}
+	if r, ok := firstRaw(m, "qr_cloud_name", "cloudinary_cloud_name"); ok {
+		if v := ParseFlexString(r); v != "" {
+			p.QRCloudName = v
+			p.CloudinaryCloudName = v
+		}
+	}
+	if r, ok := firstRaw(m, "qr_only_mode"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			p.QROnlyMode = *b
+		}
+	}
+	if r, ok := firstRaw(m, "send_payment_link"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			p.SendPaymentLink = *b
+		}
+	}
+	if r, ok := firstRaw(m, "local_qr_generation"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			p.LocalQRGeneration = *b
+		}
+	}
+	if r, ok := firstRaw(m, "local_paytm_verify"); ok {
+		if b := ParseFlexBoolPtr(r); b != nil {
+			p.LocalPaytmVerify = *b
+		}
+	}
+	if r, ok := firstRaw(m, "paytm_status_url"); ok {
+		if v := ParseFlexString(r); v != "" {
+			p.PaytmStatusURL = v
+		}
+	}
+	if r, ok := firstRaw(m, "payment_confirm_endpoint"); ok {
+		if v := ParseFlexString(r); v != "" {
+			p.PaymentConfirmEndpoint = v
+		}
+	}
+	if r, ok := firstRaw(m, "verify_endpoint"); ok {
+		if v := ParseFlexString(r); v != "" {
+			p.VerifyEndpoint = v
+		}
+	}
+	if r, ok := firstRaw(m, "verify_poll_interval_ms"); ok {
+		if v := ParseFlexInt(r); v > 0 {
+			p.VerifyPollIntervalMS = v
+		}
+	}
+	if r, ok := firstRaw(m, "verify_poll_timeout_ms"); ok {
+		if v := ParseFlexInt(r); v > 0 {
+			p.VerifyPollTimeoutMS = v
+		}
+	}
+
+	// Merge banner_template fields incrementally so partial updates preserve untouched coordinates
+	mergeBannerRaw := func(btRaw json.RawMessage) {
+		var btMap map[string]json.RawMessage
+		if json.Unmarshal(btRaw, &btMap) != nil {
+			return
+		}
+		p.BannerSpecified = true
+		explicitDisabled := false
+		if r, ok := firstRaw(btMap, "enabled", "is_enabled", "active"); ok {
+			if b := ParseFlexBoolPtr(r); b != nil {
+				p.BannerTemplate.Enabled = *b
+				if !*b {
+					explicitDisabled = true
+				}
+			}
+		}
+		if r, ok := firstRaw(btMap, "banner_url", "universal_qr_banner_url", "qr_banner_url", "url", "image_url"); ok {
+			p.BannerTemplate.BannerURL = ParseFlexString(r)
+			if strings.TrimSpace(p.BannerTemplate.BannerURL) != "" && !explicitDisabled {
+				if _, hasEn := firstRaw(btMap, "enabled", "is_enabled", "active"); !hasEn {
+					p.BannerTemplate.Enabled = true
+				}
+			}
+		}
+		if r, ok := firstRaw(btMap, "banner_width", "width"); ok {
+			if v := ParseFlexInt(r); v > 0 {
+				p.BannerTemplate.BannerWidth = v
+			}
+		}
+		if r, ok := firstRaw(btMap, "banner_height", "height"); ok {
+			if v := ParseFlexInt(r); v > 0 {
+				p.BannerTemplate.BannerHeight = v
+			}
+		}
+		if r, ok := firstRaw(btMap, "qr_size"); ok {
+			if v := ParseFlexInt(r); v > 0 {
+				p.BannerTemplate.QRSize = v
+			}
+		}
+		if r, ok := firstRaw(btMap, "qr_offset_x"); ok {
+			if ptr := ParseFlexIntPtr(r); ptr != nil {
+				p.BannerTemplate.QROffsetX = *ptr
+			}
+		}
+		if r, ok := firstRaw(btMap, "qr_offset_y"); ok {
+			if ptr := ParseFlexIntPtr(r); ptr != nil {
+				p.BannerTemplate.QROffsetY = *ptr
+			}
+		}
+		if r, ok := firstRaw(btMap, "qr_padding"); ok {
+			if ptr := ParseFlexIntPtr(r); ptr != nil && *ptr >= 0 {
+				p.BannerTemplate.QRPadding = *ptr
+			}
+		}
+		if r, ok := firstRaw(btMap, "updated_at"); ok {
+			p.BannerTemplate.UpdatedAt = ParseFlexString(r)
+		}
+	}
+
+	if btRaw, ok := firstRaw(m, "banner_template"); ok {
+		mergeBannerRaw(btRaw)
+	} else if !isNullOrEmpty(topBannerRaw) {
+		mergeBannerRaw(topBannerRaw)
+	}
+
+	if r, ok := firstRaw(m, "universal_qr_banner_url", "qr_banner_url", "banner_url"); ok {
+		if u := ParseFlexString(r); u != "" {
+			p.BannerSpecified = true
+			p.BannerTemplate.BannerURL = u
+			if _, hasBT := firstRaw(m, "banner_template"); !hasBT {
+				p.BannerTemplate.Enabled = true
+			}
+		}
+	} else if !isNullOrEmpty(topBannerURLRaw) {
+		if u := ParseFlexString(topBannerURLRaw); u != "" {
+			p.BannerSpecified = true
+			p.BannerTemplate.BannerURL = u
+			if _, hasBT := firstRaw(m, "banner_template"); !hasBT && isNullOrEmpty(topBannerRaw) {
+				p.BannerTemplate.Enabled = true
+			}
+		}
+	}
+
+	p.ApplyDefaults(s.vendor.BusinessName)
+	s.payment = p
+	bannerTpl := p.BannerTemplate
+	s.mu.Unlock()
+
+	GlobalBannerCache.SyncAsync(bannerTpl)
+	return nil
+}
+
+// MergeVendorManagementPartialRaw merges ONLY the provided sub-blocks of vendor_management
+// (settings, owner_payment_gateway, subscription_plans, managed_vendors) into RAM.
+func (s *Store) MergeVendorManagementPartialRaw(raw json.RawMessage) ([]ManagedVendor, []string, error) {
+	if isNullOrEmpty(raw) {
+		return nil, nil, nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, nil, fmt.Errorf("vendor_management section is not a JSON object: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	vm := s.vendorManagement
+	var warnings []string
+
+	if sRaw, ok := firstRaw(m, "settings"); ok {
+		var sm map[string]json.RawMessage
+		if json.Unmarshal(sRaw, &sm) == nil {
+			if r, ok2 := firstRaw(sm, "auto_renewal_reminders"); ok2 {
+				if b := ParseFlexBoolPtr(r); b != nil {
+					vm.Settings.AutoRenewalReminders = *b
+				}
+			}
+			if r, ok2 := firstRaw(sm, "renewal_reminder_days"); ok2 {
+				if days := ParseFlexIntSlice(r); days != nil {
+					vm.Settings.RenewalReminderDays = days
+				}
+			}
+			if r, ok2 := firstRaw(sm, "auto_onboarding_welcome"); ok2 {
+				if b := ParseFlexBoolPtr(r); b != nil {
+					vm.Settings.AutoOnboardingWelcome = *b
+				}
+			}
+			if r, ok2 := firstRaw(sm, "whatsapp_plan_renewal_qr"); ok2 {
+				if b := ParseFlexBoolPtr(r); b != nil {
+					vm.Settings.WhatsAppPlanRenewalQR = *b
+				}
+			}
+			if r, ok2 := firstRaw(sm, "vendor_self_service_commands"); ok2 {
+				if b := ParseFlexBoolPtr(r); b != nil {
+					vm.Settings.VendorSelfServiceCommands = *b
+				}
+			}
+			if r, ok2 := firstRaw(sm, "mall_approval_alerts"); ok2 {
+				if b := ParseFlexBoolPtr(r); b != nil {
+					vm.Settings.MallApprovalAlerts = *b
+				}
+			}
+			if r, ok2 := firstRaw(sm, "support_escalation_phone", "escalation_phone", "admin_support_phone"); ok2 {
+				vm.Settings.SupportEscalationPhone = ParseFlexString(r)
+			}
+			if r, ok2 := firstRaw(sm, "welcome_template", "onboarding_welcome_template"); ok2 {
+				vm.Settings.WelcomeTemplate = ParseFlexString(r)
+			}
+			if r, ok2 := firstRaw(sm, "renewal_template", "renewal_reminder_template"); ok2 {
+				vm.Settings.RenewalTemplate = ParseFlexString(r)
+			}
+		}
+	}
+
+	if gwRaw, ok := firstRaw(m, "owner_payment_gateway", "payment_gateway"); ok {
+		var gm map[string]json.RawMessage
+		if json.Unmarshal(gwRaw, &gm) == nil {
+			if r, ok2 := firstRaw(gm, "upi_vpa", "upi_id", "merchant_vpa", "vpa"); ok2 {
+				vm.OwnerPaymentGateway.UPIVPA = ParseFlexString(r)
+			}
+			if r, ok2 := firstRaw(gm, "paytm_mid", "mid", "merchant_id"); ok2 {
+				vm.OwnerPaymentGateway.PaytmMID = ParseFlexString(r)
+			}
+			if r, ok2 := firstRaw(gm, "payee_name", "merchant_name", "upi_name", "name"); ok2 {
+				vm.OwnerPaymentGateway.PayeeName = ParseFlexString(r)
+			}
+		}
+	}
+
+	if plansRaw, ok := firstRaw(m, "subscription_plans", "plans"); ok {
+		plans, w := DecodeSubscriptionPlans(plansRaw)
+		if plans != nil {
+			vm.SubscriptionPlans = plans
+		}
+		warnings = append(warnings, w...)
+	}
+
+	if vendorsRaw, ok := firstRaw(m, "managed_vendors", "vendors"); ok {
+		vendors, w := DecodeManagedVendors(vendorsRaw)
+		if vendors != nil {
+			vm.ManagedVendors = vendors
+		}
+		warnings = append(warnings, w...)
+	}
+
+	vm.UpdatedAt = time.Now()
+	newlyAdded := s.applyVendorManagementLocked(vm, false)
+	return newlyAdded, warnings, nil
+}
+
 // --- Products ---
 
 func (s *Store) ReplaceProducts(items []Product) {
@@ -1549,6 +2018,71 @@ func (s *Store) ListCustomers() []Customer {
 	return out
 }
 
+// DeleteCustomer silently evicts a customer profile, active cart, and short RAM chat window.
+func (s *Store) DeleteCustomer(phone string) bool {
+	cleanPhone := NormalizePhone(phone)
+	if cleanPhone == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, hadCust := s.customers[cleanPhone]
+	_, hadCart := s.activeCarts[cleanPhone]
+	_, hadChat := s.chats[cleanPhone]
+	delete(s.customers, cleanPhone)
+	delete(s.activeCarts, cleanPhone)
+	delete(s.chats, cleanPhone)
+	return hadCust || hadCart || hadChat
+}
+
+// RekeyCustomer migrates a customer profile, active cart, and short RAM chat window when
+// a vendor edits a customer's phone number (original_phone -> new phone) from Central CRM.
+func (s *Store) RekeyCustomer(originalPhone, newPhone string) bool {
+	oldKey := NormalizePhone(originalPhone)
+	newKey := NormalizePhone(newPhone)
+	if oldKey == "" || newKey == "" || oldKey == newKey {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	moved := false
+	if oldCust, ok := s.customers[oldKey]; ok && oldCust != nil {
+		if _, destExists := s.customers[newKey]; !destExists {
+			cp := *oldCust
+			cp.WANumber = newKey
+			cp.JID = newKey + "@s.whatsapp.net"
+			cp.UpdatedAt = time.Now()
+			s.customers[newKey] = &cp
+		}
+		delete(s.customers, oldKey)
+		moved = true
+	}
+	if oldCart, ok := s.activeCarts[oldKey]; ok && len(oldCart) > 0 {
+		if _, destExists := s.activeCarts[newKey]; !destExists {
+			cp := make([]CartItem, len(oldCart))
+			copy(cp, oldCart)
+			s.activeCarts[newKey] = cp
+		}
+		delete(s.activeCarts, oldKey)
+		moved = true
+	}
+	if oldChats, ok := s.chats[oldKey]; ok && len(oldChats) > 0 {
+		if _, destExists := s.chats[newKey]; !destExists {
+			cp := make([]ChatRecord, len(oldChats))
+			for i, rec := range oldChats {
+				rec.CustomerPhone = newKey
+				cp[i] = rec
+			}
+			s.chats[newKey] = cp
+		}
+		delete(s.chats, oldKey)
+		moved = true
+	}
+	return moved
+}
+
 // --- Active Carts (Variant-Aware + Stock Validated) ---
 
 func cartItemKey(productID, variant string) string {
@@ -1799,6 +2333,9 @@ func (s *Store) upsertOrderLocked(ord *Order, fromCentral bool) (*Order, bool) {
 		if o.DeliveryPartnerPhone == "" {
 			o.DeliveryPartnerPhone = existing.DeliveryPartnerPhone
 		}
+		if o.DeliveryPartnerVehicle == "" {
+			o.DeliveryPartnerVehicle = existing.DeliveryPartnerVehicle
+		}
 		if o.DeliveryOTP == "" {
 			o.DeliveryOTP = existing.DeliveryOTP
 		}
@@ -1867,6 +2404,29 @@ func (s *Store) UpsertOrderFromCentral(ord *Order) (*Order, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.upsertOrderLocked(ord, true)
+}
+
+// DeleteOrder silently removes an order from the RAM order cache (triggered by event="order.deleted").
+func (s *Store) DeleteOrder(orderID string) bool {
+	key := strings.ToUpper(strings.TrimSpace(orderID))
+	if key == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, existed := s.orders[key]
+	delete(s.orders, key)
+	if len(s.orderIDs) > 0 {
+		next := make([]string, 0, len(s.orderIDs))
+		for _, id := range s.orderIDs {
+			if id != key {
+				next = append(next, id)
+			}
+		}
+		s.orderIDs = next
+	}
+	return existed
 }
 
 func (s *Store) GetOrder(orderID string) *Order {

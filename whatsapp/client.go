@@ -1342,3 +1342,38 @@ func SendImageFromURL(client *whatsmeow.Client, phone, imageURL, caption string)
 	}
 	return SendImageBytesWithThumb(client, phone, imgBytes, thumbBytes, mimeType, caption)
 }
+
+var (
+	outboundPaceMu   sync.Mutex
+	lastOutboundSend time.Time
+)
+
+// WaitOutboundSendPace enforces a gentle minimum spacing between automated outbound messages
+// (e.g., Central broadcast campaigns or reminder bursts) to stay safely under WhatsApp rate limits.
+func WaitOutboundSendPace() {
+	const minGap = 400 * time.Millisecond
+	outboundPaceMu.Lock()
+	now := time.Now()
+	if !lastOutboundSend.IsZero() {
+		if elapsed := now.Sub(lastOutboundSend); elapsed < minGap {
+			time.Sleep(minGap - elapsed)
+			now = time.Now()
+		}
+	}
+	lastOutboundSend = now
+	outboundPaceMu.Unlock()
+}
+
+// SummarizeForRAMChat collapses newlines and truncates an outbound alert/broadcast to a single brief line
+// so the customer's 10-message RAM window keeps lightweight context without bloating AI tokens.
+func SummarizeForRAMChat(text string, maxRunes int) string {
+	collapsed := strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
+	if maxRunes <= 0 || collapsed == "" {
+		return collapsed
+	}
+	runes := []rune(collapsed)
+	if len(runes) <= maxRunes {
+		return collapsed
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}

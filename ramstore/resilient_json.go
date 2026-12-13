@@ -359,13 +359,13 @@ func DecodeVendorProfile(raw json.RawMessage) (*VendorProfile, error) {
 	if r, ok := firstRaw(m, "estimated_delivery_time", "delivery_eta", "eta"); ok {
 		v.EstimatedDeliveryTime = ParseFlexString(r)
 	}
-	if r, ok := firstRaw(m, "subscription_active"); ok {
+	if r, ok := firstRaw(m, "subscription_active", "subscription_valid"); ok {
 		v.SubscriptionActive = ParseFlexBoolPtr(r)
 	}
 	if r, ok := firstRaw(m, "subscription_valid_until", "subscription_expires_at"); ok {
 		v.SubscriptionValidUntil = ParseFlexString(r)
 	}
-	if r, ok := firstRaw(m, "admin_ai_auto_reply_allowed", "admin_ai_allowed"); ok {
+	if r, ok := firstRaw(m, "admin_ai_auto_reply_allowed", "admin_ai_allowed", "auto_reply_enabled"); ok {
 		v.AdminAIAutoReplyAllowed = ParseFlexBoolPtr(r)
 	}
 	if r, ok := firstRaw(m, "admin_pause_reason"); ok {
@@ -1067,6 +1067,9 @@ func DecodeOrder(raw json.RawMessage) (*Order, error) {
 	}
 	if r, ok := firstRaw(m, "delivery_partner_phone", "rider_phone"); ok {
 		o.DeliveryPartnerPhone = ParseFlexString(r)
+	}
+	if r, ok := firstRaw(m, "delivery_partner_vehicle", "rider_vehicle", "vehicle_number"); ok {
+		o.DeliveryPartnerVehicle = ParseFlexString(r)
 	}
 	if r, ok := firstRaw(m, "delivery_otp", "otp"); ok {
 		o.DeliveryOTP = ParseFlexString(r)
