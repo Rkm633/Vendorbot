@@ -316,7 +316,7 @@ async function loadUserProfile() {
         }
 
         const aiProv = document.getElementById('prof-ai-provider');
-        const providerText = `${data.ai_provider || 'Groq'} · ${data.ai_model || 'llama-3.3-70b-versatile'}`;
+        const providerText = `${data.ai_provider || 'Groq'} · ${data.ai_model || 'openai/gpt-oss-120b'}`;
         if (aiProv) aiProv.innerText = providerText;
 
         const createdAt = document.getElementById('prof-created-at');
@@ -569,7 +569,7 @@ export function getProfileSecurityHTML() {
                         <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">AI Sales Engine</span>
                         <i class="fa-solid fa-wand-magic-sparkles text-purple-400 text-xs"></i>
                     </div>
-                    <div id="prof-ai-provider" class="text-xs font-black text-purple-300 font-mono truncate">Groq · llama-3.3-70b</div>
+                    <div id="prof-ai-provider" class="text-xs font-black text-purple-300 font-mono truncate">Groq · openai/gpt-oss-120b</div>
                     <div class="flex items-center justify-between text-[11px] text-slate-400 pt-0.5">
                         <span>24/7 RAG Responder</span>
                         <button type="button" onclick="switchTab('ai')" class="text-purple-300 hover:underline font-bold cursor-pointer">Configure AI →</button>

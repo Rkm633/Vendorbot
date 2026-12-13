@@ -2036,16 +2036,13 @@
                     <label for="ai-provider">Provider</label>
                     <select class="select" id="ai-provider">
                       <option value="">Select provider</option>
-                      <option value="groq">Groq</option>
-                      <option value="gemini">Google Gemini</option>
-                      <option value="openai">OpenAI</option>
-                      <option value="deepseek">DeepSeek</option>
-                      <option value="openrouter">OpenRouter</option>
+                      <option value="gemini">Google Gemini (3.5/3.1 Flash Lite + Gemma 4)</option>
+                      <option value="groq">Groq (gpt-oss-120b / gpt-oss-20b + Whisper)</option>
                     </select>
                   </div>
                   <div class="field">
-                    <label for="ai-model">Model</label>
-                    <input class="input mono" id="ai-model" placeholder="Groq auto-rotates 3 active models (qwen3.8-27b, gpt-oss-20b/120b)" />
+                    <label for="ai-model">Model (Auto-Managed Priority Pool)</label>
+                    <input class="input mono" id="ai-model" placeholder="Gemini: 3.5/3.1-flash-lite, gemma-4-26b/31b | Groq: gpt-oss-120b/20b" />
                   </div>
                 </div>
 

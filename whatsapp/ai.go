@@ -85,18 +85,19 @@ type AIResponseStateJSON struct {
 }
 
 // -----------------------------------------------------------------------------
-// GROQ-ONLY 3-MODEL POOL & FULL TPD/TPM SCHEDULER ACROSS ALL KEYS × MODELS
+// STRICT MODEL LOCKDOWN & CACHE-AFFINITY STICKY PRIORITY POOLS (v5)
 // -----------------------------------------------------------------------------
 
-// Strictly active Groq text models ONLY (condition applies exclusively to Groq API).
+// Strictly active Groq text models ONLY (Priority #1 -> Priority #2).
+// NEVER switch to Qwen, Llama, or any other model under any circumstance.
 var groqAllowedModels = []string{
-	"qwen/qwen3.8-27b",
-	"openai/gpt-oss-20b",
 	"openai/gpt-oss-120b",
+	"openai/gpt-oss-20b",
 }
 
-// Strictly ordered Gemini API priority ladder (applied whenever a Gemini API key is used):
+// Strictly ordered Gemini API priority ladder ONLY (Priority #1 -> #4):
 // 1st: gemini-3.5-flash-lite | 2nd: gemini-3.1-flash-lite | 3rd: Gemma 4 26B | 4th: Gemma 4 31B
+// NEVER switch to any other Gemini/Gemma model under any circumstance.
 var geminiPriorityModels = []string{
 	"gemini-3.5-flash-lite",
 	"gemini-3.1-flash-lite",
@@ -105,6 +106,7 @@ var geminiPriorityModels = []string{
 }
 
 // Strictly active Groq Whisper audio models ONLY for voice note transcription.
+// Audio uses Groq ONLY; if no Groq API key is configured, audio messages are ignored cleanly.
 var groqAudioModels = []string{
 	"whisper-large-v3-turbo",
 	"whisper-large-v3",
@@ -118,10 +120,10 @@ func GetModelPoolConfig() (geminiPriority []string, groqText []string, groqAudio
 	return
 }
 
-// MaxLLMHistoryMessages caps the sliding window sent to the LLM to total 6 recent
-// messages (user + assistant combined) to slash input tokens while RAM still keeps
+// MaxLLMHistoryMessages caps the sliding window sent to the LLM to 4 recent
+// messages (2 exchanges) for minimum token consumption while RAM still keeps
 // ramstore.MaxChatsPerCustomer (10) messages for the Live Chat dashboard.
-const MaxLLMHistoryMessages = 6
+const MaxLLMHistoryMessages = 4
 
 type groqSlotState struct {
 	tpmCooldownUntil  time.Time
@@ -133,6 +135,7 @@ type groqSlotState struct {
 }
 
 type groqCandidateSlot struct {
+	priority  int
 	keyIndex  int
 	apiKey    string
 	keyHash   string
@@ -142,13 +145,14 @@ type groqCandidateSlot struct {
 }
 
 type groqPoolManager struct {
-	mu     sync.Mutex
-	slots  map[string]*groqSlotState
-	cursor uint64
+	mu          sync.Mutex
+	slots       map[string]*groqSlotState
+	stickyKey   map[string]string // model -> last healthy keyHash (preserves Groq prefix cache affinity!)
 }
 
 var groqPool = &groqPoolManager{
-	slots: make(map[string]*groqSlotState),
+	slots:     make(map[string]*groqSlotState),
+	stickyKey: make(map[string]string),
 }
 
 func shortKeyHash(apiKey string) string {
@@ -220,67 +224,60 @@ func (pm *groqPoolManager) getSlotLocked(kHash, model string, now time.Time) *gr
 	return st
 }
 
-// buildCandidates builds the full (active Groq keys × 3 Groq models) matrix split into:
-//   - ready: immediately usable slots balanced across all keys & all 3 models for full TPD utilization
-//   - tpmDelayed: non-TPD slots temporarily on short TPM cooldown (sorted by soonest expiry)
+// buildCandidates builds Cache-Affinity Sticky Priority slots across STRICTLY ONLY
+// the 2 allowed Groq text models (Tier 0: openai/gpt-oss-120b -> Tier 1: openai/gpt-oss-20b).
+// Stays pinned on the active sticky (key, model) to maximize Groq automatic prefix token caching,
+// and seamlessly fails over to the next key or Tier 1 only when TPM/TPD/errors hit.
 func (pm *groqPoolManager) buildCandidates(groqKeys []string) (ready []groqCandidateSlot, tpmDelayed []groqCandidateSlot) {
 	now := time.Now()
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
-	total := len(groqKeys) * len(groqAllowedModels)
-	if total == 0 {
+	if len(groqKeys) == 0 {
 		return nil, nil
 	}
 
-	// Build interleaved matrix: iterate models across all keys so every key × every model gets TPD coverage
-	matrix := make([]groqCandidateSlot, 0, total)
-	for mIdx, model := range groqAllowedModels {
-		_ = mIdx
+	for prio, model := range groqAllowedModels {
+		sticky := pm.stickyKey[model]
+		var tierReady []groqCandidateSlot
 		for kIdx, key := range groqKeys {
-			matrix = append(matrix, groqCandidateSlot{
-				keyIndex: kIdx,
-				apiKey:   key,
-				keyHash:  shortKeyHash(key),
-				model:    model,
-			})
+			kHash := shortKeyHash(key)
+			st := pm.getSlotLocked(kHash, model, now)
+			if now.Before(st.authDisabledUntil) || now.Before(st.tpdCooldownUntil) {
+				continue
+			}
+			slot := groqCandidateSlot{
+				priority:  prio,
+				keyIndex:  kIdx,
+				apiKey:    key,
+				keyHash:   kHash,
+				model:     model,
+				tokensDay: st.tokensUsedToday,
+				tpmUntil:  st.tpmCooldownUntil,
+			}
+			if now.Before(st.tpmCooldownUntil) {
+				tpmDelayed = append(tpmDelayed, slot)
+			} else {
+				tierReady = append(tierReady, slot)
+			}
 		}
+		// Pin sticky key FIRST within the same priority tier so Groq prompt cache hits stay hot!
+		sort.SliceStable(tierReady, func(i, j int) bool {
+			iSticky := sticky != "" && tierReady[i].keyHash == sticky
+			jSticky := sticky != "" && tierReady[j].keyHash == sticky
+			if iSticky != jSticky {
+				return iSticky
+			}
+			return tierReady[i].tokensDay < tierReady[j].tokensDay
+		})
+		ready = append(ready, tierReady...)
 	}
-
-	// Round-robin offset across the K × 3 matrix so consecutive requests spread across all models & keys
-	start := int(pm.cursor % uint64(total))
-	pm.cursor++
-
-	rotated := make([]groqCandidateSlot, 0, total)
-	rotated = append(rotated, matrix[start:]...)
-	rotated = append(rotated, matrix[:start]...)
-
-	for _, slot := range rotated {
-		st := pm.getSlotLocked(slot.keyHash, slot.model, now)
-		if now.Before(st.authDisabledUntil) {
-			continue
-		}
-		if now.Before(st.tpdCooldownUntil) {
-			continue
-		}
-		slot.tokensDay = st.tokensUsedToday
-		slot.tpmUntil = st.tpmCooldownUntil
-		if now.Before(st.tpmCooldownUntil) {
-			tpmDelayed = append(tpmDelayed, slot)
-		} else {
-			ready = append(ready, slot)
-		}
-	}
-
-	// Sort ready slots gently by lowest daily token usage (keeping round-robin tie-break)
-	// so every model on every active key drains its full TPD evenly!
-	sort.SliceStable(ready, func(i, j int) bool {
-		// Bucket by 5k tokens so round-robin rotation still spreads burst TPM cleanly
-		return (ready[i].tokensDay / 5000) < (ready[j].tokensDay / 5000)
-	})
 
 	sort.SliceStable(tpmDelayed, func(i, j int) bool {
-		return tpmDelayed[i].tpmUntil.Before(tpmDelayed[j].tpmUntil)
+		if !tpmDelayed[i].tpmUntil.Equal(tpmDelayed[j].tpmUntil) {
+			return tpmDelayed[i].tpmUntil.Before(tpmDelayed[j].tpmUntil)
+		}
+		return tpmDelayed[i].priority < tpmDelayed[j].priority
 	})
 
 	return ready, tpmDelayed
@@ -294,13 +291,17 @@ func (pm *groqPoolManager) recordSuccess(kHash, model string, totalTokens int64,
 	st.tokensUsedToday += totalTokens
 	st.requestsToday++
 	st.tpmCooldownUntil = time.Time{}
-	// Proactively pace if Groq header reports near-zero remaining TPM tokens (< 800)
-	if remainingTokens >= 0 && remainingTokens < 800 {
+	pm.stickyKey[model] = kHash
+	// Proactively pace if Groq header reports near-zero remaining TPM tokens (< 1000)
+	if remainingTokens >= 0 && remainingTokens < 1000 {
 		wait := resetTokensDur
 		if wait <= 0 || wait > 75*time.Second {
 			wait = 15 * time.Second
 		}
 		st.tpmCooldownUntil = now.Add(wait)
+		if pm.stickyKey[model] == kHash {
+			delete(pm.stickyKey, model)
+		}
 	}
 }
 
@@ -447,11 +448,12 @@ type geminiCandidateSlot struct {
 type geminiPoolManager struct {
 	mu        sync.Mutex
 	slots     map[string]*geminiSlotState
-	keyCursor uint64
+	stickyKey map[string]string // model -> last healthy keyHash (maximizes Gemini Explicit + Implicit Prefix Cache!)
 }
 
 var geminiPool = &geminiPoolManager{
-	slots: make(map[string]*geminiSlotState),
+	slots:     make(map[string]*geminiSlotState),
+	stickyKey: make(map[string]string),
 }
 
 func (pm *geminiPoolManager) getSlotLocked(kHash, model string, now time.Time) *geminiSlotState {
@@ -474,7 +476,8 @@ func (pm *geminiPoolManager) getSlotLocked(kHash, model string, now time.Time) *
 
 // buildCandidates returns candidate (key × model) slots in STRICT model priority order
 // (1st: gemini-3.5-flash-lite -> 2nd: gemini-3.1-flash-lite -> 3rd: gemma-4-26b-a4b-it -> 4th: gemma-4-31b-it),
-// while balancing across ALL active Gemini API keys within each priority tier so every key & model's full quota is used!
+// using Cache-Affinity Sticky Key pinning within each priority tier so Gemini Explicit & Implicit
+// Prefix Caching stays hot across consecutive messages and switches key/model immediately on 429/404/error.
 func (pm *geminiPoolManager) buildCandidates(geminiKeys []string) (ready []geminiCandidateSlot, rpmDelayed []geminiCandidateSlot) {
 	if len(geminiKeys) == 0 {
 		return nil, nil
@@ -483,15 +486,10 @@ func (pm *geminiPoolManager) buildCandidates(geminiKeys []string) (ready []gemin
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
-	keyCount := len(geminiKeys)
-	keyStart := int(pm.keyCursor % uint64(keyCount))
-	pm.keyCursor++
-
 	for prio, model := range geminiPriorityModels {
+		sticky := pm.stickyKey[model]
 		var tierReady []geminiCandidateSlot
-		for offset := 0; offset < keyCount; offset++ {
-			kIdx := (keyStart + offset) % keyCount
-			apiKey := geminiKeys[kIdx]
+		for kIdx, apiKey := range geminiKeys {
 			kHash := shortKeyHash(apiKey)
 			st := pm.getSlotLocked(kHash, model, now)
 			if now.Before(st.authDisabledUntil) || now.Before(st.rpdCooldownUntil) || now.Before(st.notFoundUntil) {
@@ -512,9 +510,14 @@ func (pm *geminiPoolManager) buildCandidates(geminiKeys []string) (ready []gemin
 				tierReady = append(tierReady, slot)
 			}
 		}
-		// Balance multiple Gemini keys evenly within the same priority tier
+		// Keep sticky key first within tier for maximum Gemini explicit/implicit cache reuse
 		sort.SliceStable(tierReady, func(i, j int) bool {
-			return (tierReady[i].requestsDay / 5) < (tierReady[j].requestsDay / 5)
+			iSticky := sticky != "" && tierReady[i].keyHash == sticky
+			jSticky := sticky != "" && tierReady[j].keyHash == sticky
+			if iSticky != jSticky {
+				return iSticky
+			}
+			return tierReady[i].requestsDay < tierReady[j].requestsDay
 		})
 		ready = append(ready, tierReady...)
 	}
@@ -537,6 +540,7 @@ func (pm *geminiPoolManager) recordSuccess(kHash, model string, totalTokens int6
 	st.tokensUsedToday += totalTokens
 	st.requestsToday++
 	st.rpmCooldownUntil = time.Time{}
+	pm.stickyKey[model] = kHash
 }
 
 func (pm *geminiPoolManager) markRPMCooldown(kHash, model string, dur time.Duration) {
@@ -788,9 +792,23 @@ func (pm *groqAudioPoolManager) markAuthDisabledForKey(kHash string, dur time.Du
 	}
 }
 
+// HasGroqAPIKey reports whether at least one valid Groq API key (gsk_...) is configured
+// in the vendor's AI settings or server environment. Used to enforce the strict rule:
+// Audio transcription uses Groq ONLY — if no Groq key exists, audio messages get NO reply.
+func HasGroqAPIKey(username string) bool {
+	cfg := GetUserConfigRAM(username)
+	for _, k := range collectCandidateAPIKeys(username, cfg) {
+		if strings.HasPrefix(strings.TrimSpace(k), "gsk_") {
+			return true
+		}
+	}
+	return false
+}
+
 // TranscribeVoiceNoteGroqPool transcribes audio STRICTLY using Groq's whisper-large-v3-turbo &
 // whisper-large-v3 across ALL active Groq API keys, automatically switching models/keys on any
 // RPM, hourly audio-seconds, or daily limit so every model's full quota is utilized.
+// NEVER falls back to any other model or provider.
 func TranscribeVoiceNoteGroqPool(username string, audioBytes []byte, durationSec int) string {
 	if len(audioBytes) == 0 {
 		return ""
@@ -1182,37 +1200,46 @@ func collectCandidateAPIKeys(username string, cfg *UserConfigRAM) []string {
 	return rotated
 }
 
-// callAIWithKeyFallback routes:
-//   - Groq keys through the strict 3-model × multi-key TPD/TPM pool
-//   - Gemini keys through the strict 4-model priority ladder (gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemma-4-26b-a4b-it -> gemma-4-31b-it) × multi-key RPM/RPD pool
-//   - Other providers (OpenAI / DeepSeek / OpenRouter) on standard key failover
+// callAIWithKeyFallback enforces STRICT MODEL LOCKDOWN:
+//   - Groq keys (`gsk_...`) -> STRICTLY ONLY openai/gpt-oss-120b -> openai/gpt-oss-20b
+//   - Gemini keys (`AIzaSy...`) -> STRICTLY ONLY gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemma-4-26b-a4b-it -> gemma-4-31b-it
+//   - NEVER switches to Qwen, Llama, OpenRouter, Decision models, or any other model under any circumstance!
 func callAIWithKeyFallback(username string, cfg *UserConfigRAM, sysPrompt string, history []ChatMessage, jsonMode bool) (string, error) {
 	keys := collectCandidateAPIKeys(username, cfg)
 	if len(keys) == 0 {
-		return "", fmt.Errorf("no AI API key configured in vendor AI settings or environment")
+		return "", fmt.Errorf("no Gemini or Groq AI API key configured in vendor AI settings or environment")
 	}
 
 	var groqKeys []string
 	var geminiKeys []string
-	var otherKeys []string
 	for _, k := range keys {
-		if isGroqProvider(cfg.Provider, k) {
-			groqKeys = append(groqKeys, k)
-		} else if isGeminiProvider(cfg.Provider, k) {
-			geminiKeys = append(geminiKeys, k)
-		} else {
-			otherKeys = append(otherKeys, k)
+		t := strings.TrimSpace(k)
+		if strings.HasPrefix(t, "gsk_") {
+			groqKeys = append(groqKeys, t)
+		} else if strings.HasPrefix(t, "AIzaSy") {
+			geminiKeys = append(geminiKeys, t)
+		} else if isGeminiProvider(cfg.Provider, t) {
+			geminiKeys = append(geminiKeys, t)
+		} else if isGroqProvider(cfg.Provider, t) {
+			groqKeys = append(groqKeys, t)
 		}
 	}
 
-	preferGemini := strings.EqualFold(strings.TrimSpace(cfg.Provider), "gemini") || strings.HasPrefix(strings.TrimSpace(cfg.APIKey), "AIzaSy")
+	if len(geminiKeys) == 0 && len(groqKeys) == 0 {
+		return "", fmt.Errorf("only Gemini (AIzaSy...) and Groq (gsk_...) API keys are supported by the locked model pools")
+	}
+
+	preferGemini := strings.EqualFold(strings.TrimSpace(cfg.Provider), "gemini") ||
+		strings.HasPrefix(strings.TrimSpace(cfg.APIKey), "AIzaSy") ||
+		(len(geminiKeys) > 0 && len(groqKeys) == 0)
+	safeTemp := clampSalesTemperature(cfg.Temperature)
 	var lastErr error
 
 	runGemini := func() (string, bool) {
 		if len(geminiKeys) == 0 {
 			return "", false
 		}
-		res, err := callGeminiPoolWithHistory(geminiKeys, cfg.Temperature, sysPrompt, history, jsonMode)
+		res, err := callGeminiPoolWithHistory(geminiKeys, safeTemp, sysPrompt, history, jsonMode)
 		if err == nil && strings.TrimSpace(res) != "" {
 			return res, true
 		}
@@ -1224,7 +1251,7 @@ func callAIWithKeyFallback(username string, cfg *UserConfigRAM, sysPrompt string
 		if len(groqKeys) == 0 {
 			return "", false
 		}
-		res, err := callGroqPoolWithHistory(groqKeys, cfg.Temperature, sysPrompt, history, jsonMode)
+		res, err := callGroqPoolWithHistory(groqKeys, safeTemp, sysPrompt, history, jsonMode)
 		if err == nil && strings.TrimSpace(res) != "" {
 			return res, true
 		}
@@ -1237,7 +1264,7 @@ func callAIWithKeyFallback(username string, cfg *UserConfigRAM, sysPrompt string
 			return res, nil
 		}
 		if len(groqKeys) > 0 {
-			log.Printf("🔄 [AI Fallback] All Gemini priority models/keys unavailable (%v) — falling back to Groq pool...", lastErr)
+			log.Printf("🔄 [AI Fallback] All locked Gemini models unavailable (%v) — switching to locked Groq pool (gpt-oss-120b/20b)...", lastErr)
 			if res, ok := runGroq(); ok {
 				return res, nil
 			}
@@ -1247,29 +1274,17 @@ func callAIWithKeyFallback(username string, cfg *UserConfigRAM, sysPrompt string
 			return res, nil
 		}
 		if len(geminiKeys) > 0 {
-			log.Printf("🔄 [AI Fallback] All Groq key×model slots unavailable (%v) — falling back to Gemini priority pool...", lastErr)
+			log.Printf("🔄 [AI Fallback] All locked Groq models unavailable (%v) — switching to locked Gemini priority pool...", lastErr)
 			if res, ok := runGemini(); ok {
 				return res, nil
 			}
 		}
 	}
 
-	// Remaining non-Groq / non-Gemini providers (OpenAI / DeepSeek / OpenRouter)
-	for idx, key := range otherKeys {
-		res, err := callNonGroqModelWithHistory(cfg.Provider, cfg.Model, cfg.Temperature, key, sysPrompt, history, jsonMode)
-		if err == nil && strings.TrimSpace(res) != "" {
-			return res, nil
-		}
-		lastErr = err
-		if idx < len(otherKeys)-1 {
-			log.Printf("🔄 [AI Multi-Key Fallback] Key #%d failed (%v) — switching automatically to backup key #%d...", idx+1, err, idx+2)
-		}
-	}
-
 	if lastErr != nil {
 		return "", lastErr
 	}
-	return "", fmt.Errorf("all AI keys failed to return a reply")
+	return "", fmt.Errorf("all locked Gemini/Groq model pools failed to return a clean reply")
 }
 
 func resolveAPIKey(username, cfgKey string) string {
@@ -1559,7 +1574,12 @@ func BuildOctopusContext(username, customerPhone, _ string) string {
 }
 
 func stripThinkBlocks(raw string) string {
-	return strings.TrimSpace(thinkTagRegex.ReplaceAllString(raw, ""))
+	s := thinkTagRegex.ReplaceAllString(raw, "")
+	// Also strip any unclosed <think> block if a reasoning model truncated mid-thought
+	if idx := strings.Index(strings.ToLower(s), "<think>"); idx != -1 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
 }
 
 func ExtractJSONSubstring(raw string) string {
@@ -1567,11 +1587,22 @@ func ExtractJSONSubstring(raw string) string {
 	return strings.TrimSpace(jsonExtractorRegex.FindString(cleaned))
 }
 
+var markdownDoubleBoldRe = regexp.MustCompile(`\*\*([^*\n]+)\*\*`)
+
 func SanitizeAIReplyText(s string) string {
 	res := stripThinkBlocks(s)
 	if res == "" {
 		return ""
 	}
+	// Unescape literal "\n", "\\n", "\r\n", "\t", and "\"" so WhatsApp renders real line breaks
+	res = strings.ReplaceAll(res, `\r\n`, "\n")
+	res = strings.ReplaceAll(res, `\\n`, "\n")
+	res = strings.ReplaceAll(res, `\n`, "\n")
+	res = strings.ReplaceAll(res, `\t`, " ")
+	res = strings.ReplaceAll(res, `\"`, `"`)
+	// Convert Markdown **bold** to WhatsApp *bold*
+	res = markdownDoubleBoldRe.ReplaceAllString(res, `*$1*`)
+
 	delims := []string{"*actions*:", "**actions**:", "\"actions\":", "actions:", "[actions]"}
 	for _, delim := range delims {
 		if idx := strings.Index(strings.ToLower(res), delim); idx != -1 {
@@ -1621,12 +1652,31 @@ func SanitizeAIReplyText(s string) string {
 		}
 	}
 	res = strings.Join(cleanedLines, "\n")
+	res = whitespaceCollapse.ReplaceAllString(res, "\n\n")
 	// Preserve valid WhatsApp *bold* markers at start/end (do NOT trim '*')
 	res = strings.Trim(res, " ,\"'}{][\n\r`")
 	if res == "" || strings.HasPrefix(res, "{") || strings.HasPrefix(res, "[") {
 		return ""
 	}
 	return res
+}
+
+// validateRawModelOutput verifies a model's output before accepting it from the pool.
+// In jsonMode, parses the JSON and validates `ai_reply_text`; otherwise validates raw text.
+func validateRawModelOutput(raw string, jsonMode bool) (bool, string) {
+	lang := ramstore.Global.GetVendor().Language
+	if jsonMode {
+		parsed, err := ParseOctopusAIResponse(raw)
+		if err != nil || parsed == nil {
+			return false, "invalid or missing Octopus JSON"
+		}
+		if strings.TrimSpace(parsed.AIReplyText) == "" || parsed.AIReplyText == SafeAIFallbackReply {
+			return false, "empty or fallback ai_reply_text"
+		}
+		return ValidateAIReplyQuality(parsed.AIReplyText, lang)
+	}
+	clean := SanitizeAIReplyText(raw)
+	return ValidateAIReplyQuality(clean, lang)
 }
 
 func tryExtractPseudoAIReply(raw string) string {
@@ -1905,12 +1955,13 @@ func GenerateAIContextualReply(username, customerPhone, situationContext string,
 	return SanitizeAIReplyText(reply), nil
 }
 
-// GenerateOctopusAIReply runs the Master Octopus Agentic Brain strictly from RAM state
-// powered by the Micro-Capsule Adaptive Context Engine (MCACE v3):
-//   - Zero hardcoded customer replies (100% live AI-generated responses)
-//   - Surgical 5-capsule prompt/history pruning (~70-85% fewer input tokens!)
-//   - Ephemeral P1/P2 product Short-ID aliasing (eliminates UUID token bloat & typos)
-//   - Smart Pass-2 INV swap on `search_catalog`
+// GenerateOctopusAIReply runs the Master Marketing & Sales Agent Brain strictly from RAM state
+// powered by Static Prefix Token Caching (v4):
+//   - 100% static, bit-for-bit identical system prompt across all turns & customers
+//     (enables Gemini Explicit/Implicit Context Caching + Groq/OpenAI Prefix Caching)
+//   - Dynamic per-customer state & matched products attached ONLY to the latest user turn
+//   - Anti-Gibberish Output Quality Guard + safe temperature clamping (0.20–0.45)
+//   - Pass-2 `search_catalog` reuses the EXACT same cached static prefix!
 func GenerateOctopusAIReply(username, customerPhone, incomingText string, cfg *UserConfigRAM) (*OctopusAIResponse, error) {
 	cleanPhone := FormatPhone(customerPhone)
 	if cfg == nil {
@@ -1926,12 +1977,12 @@ func GenerateOctopusAIReply(username, customerPhone, incomingText string, cfg *U
 		fullHistory = updateSlidingWindowRAM(username, cleanPhone, "user", incomingText)
 	}
 
-	// Compile surgical Micro-Capsule prompt + distilled history + ephemeral P1/P2 alias map (<0.3ms, 0 LLM tokens)
-	compiled := BuildCapsulePromptAndHistory(username, cleanPhone, incomingText, fullHistory, cfg)
-	log.Printf("🧠 [Micro-Capsule] +%s | capsule=%s | ~%d est_in_tok | hist=%d | aliases=%d",
-		cleanPhone, compiled.Capsule, compiled.EstInputTokens, len(compiled.History), compiled.Aliases.Count())
+	// Build 100% static cacheable system prompt + tiny dynamic live turn message
+	compiled := BuildStoreTurnContext(username, cleanPhone, incomingText, fullHistory, cfg)
+	log.Printf("💾 [TokenCache SalesAgent] +%s | prefix=%s (~%d static_tok) | est_total=%d | hist=%d | aliases=%d",
+		cleanPhone, compiled.StaticPromptHash[:8], compiled.StaticPrefixTokens, compiled.EstInputTokens, len(compiled.History), compiled.Aliases.Count())
 
-	aiResponse, err := callAIWithKeyFallback(username, cfg, compiled.SystemPrompt, compiled.History, true)
+	aiResponse, err := callAIWithKeyFallback(username, cfg, compiled.StaticSystemPrompt, compiled.History, true)
 	if err != nil || aiResponse == "" {
 		log.Printf("⚠️ GenerateOctopusAIReply error for +%s: %v", cleanPhone, err)
 		return &OctopusAIResponse{AIReplyText: SafeAIFallbackReply, Actions: []AIActionItem{}, ExecuteHand: "chat_only"}, err
@@ -1965,13 +2016,18 @@ func GenerateOctopusAIReply(username, customerPhone, incomingText string, cfg *U
 
 	if hasSearchHand && (len(lookupQueries) > 0 || len(lookupCategories) > 0) {
 		searchResultBlock := ExecuteSearchCatalogHandAliased(lookupQueries, lookupCategories, compiled.Aliases)
-		log.Printf("🔎 [Octopus search_catalog] queries=%v categories=%v -> resolved in RAM (aliases=%d)", lookupQueries, lookupCategories, compiled.Aliases.Count())
+		log.Printf("🔎 [SalesAgent search_catalog] queries=%v categories=%v -> resolved in RAM (aliases=%d)", lookupQueries, lookupCategories, compiled.Aliases.Count())
 
-		// Smart Pass-2 Swap: replace Pass-1 INV block cleanly with SEARCH_RESULTS (saves ~200-350 tokens!)
-		followUpPrompt := compiled.BasePrompt + "\n\n" + searchResultBlock +
-			"\n\nFINAL PASS: Answer warmly using SEARCH_RESULTS above (use exact P1/P2 IDs). Do NOT call search_catalog again."
+		// Pass-2 reuses the EXACT SAME compiled.StaticSystemPrompt so provider Token Cache hits 100%!
+		pass2History := make([]ChatMessage, len(compiled.History))
+		copy(pass2History, compiled.History)
+		if len(pass2History) > 0 {
+			last := &pass2History[len(pass2History)-1]
+			last.Content = last.Content + "\n\n[SEARCH_RESULTS]\n" + searchResultBlock +
+				"\n\n(FINAL PASS: Reply warmly using [SEARCH_RESULTS] above with exact P1/P2 IDs. Do NOT call search_catalog again.)"
+		}
 
-		aiResponse2, err2 := callAIWithKeyFallback(username, cfg, followUpPrompt, compiled.History, true)
+		aiResponse2, err2 := callAIWithKeyFallback(username, cfg, compiled.StaticSystemPrompt, pass2History, true)
 		if err2 == nil && strings.TrimSpace(aiResponse2) != "" {
 			if parsed2, errP2 := ParseOctopusAIResponse(aiResponse2); errP2 == nil && parsed2 != nil {
 				ResolveActionProductAliases(parsed2, compiled.Aliases)
@@ -2029,20 +2085,22 @@ func AsyncCentralSync(username, customerPhone, incomingText, aiReplyText string)
 	}()
 }
 
-// CallAIModelWithHistory calls Groq (strictly 3-model TPD/TPM rotation), Gemini (4-model priority pool), OpenAI, DeepSeek, or OpenRouter.
-func CallAIModelWithHistory(provider, model string, temperature float64, rawApiKey, sysPrompt string, history []ChatMessage) (string, error) {
+// CallAIModelWithHistory strictly calls ONLY the locked Groq (gpt-oss-120b/20b)
+// or locked Gemini (gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemma-4-26b/31b) pools.
+func CallAIModelWithHistory(provider, _ string, temperature float64, rawApiKey, sysPrompt string, history []ChatMessage) (string, error) {
 	apiKey := strings.TrimSpace(rawApiKey)
 	if apiKey == "" {
 		return "", fmt.Errorf("empty API key")
 	}
+	safeTemp := clampSalesTemperature(temperature)
 
-	if isGroqProvider(provider, apiKey) {
-		return callGroqPoolWithHistory([]string{apiKey}, temperature, sysPrompt, history, true)
-	}
 	if isGeminiProvider(provider, apiKey) {
-		return callGeminiPoolWithHistory([]string{apiKey}, temperature, sysPrompt, history, true)
+		return callGeminiPoolWithHistory([]string{apiKey}, safeTemp, sysPrompt, history, true)
 	}
-	return callNonGroqModelWithHistory(provider, model, temperature, apiKey, sysPrompt, history, true)
+	if isGroqProvider(provider, apiKey) {
+		return callGroqPoolWithHistory([]string{apiKey}, safeTemp, sysPrompt, history, true)
+	}
+	return "", fmt.Errorf("unsupported AI provider %q: strictly locked to Gemini and Groq pools only", provider)
 }
 
 func isNumericOrPhone(s string) bool {
@@ -2079,11 +2137,20 @@ func callGroqPoolWithHistory(groqKeys []string, temperature float64, sysPrompt s
 	}
 	messages := buildOpenAIMessages(sysPrompt, history)
 	ready, tpmDelayed := groqPool.buildCandidates(groqKeys)
+	prefixHash := sha256ShortHex(sysPrompt)
+	prefixTok := estimateTokenCount(sysPrompt)
 
 	var lastErr error
 	trySlot := func(slot groqCandidateSlot) (string, bool, error) {
-		text, tokens, status, headers, body, err := callGroqSingleModel(slot.apiKey, slot.model, temperature, messages, jsonMode)
+		text, tokens, promptTok, cachedTok, status, headers, body, err := callGroqSingleModel(slot.apiKey, slot.model, temperature, messages, jsonMode)
 		if err == nil && strings.TrimSpace(text) != "" {
+			if okQual, reason := validateRawModelOutput(text, jsonMode); !okQual {
+				globalPromptCache.recordQualityReject()
+				groqPool.markTPMCooldown(slot.keyHash, slot.model, 2*time.Minute)
+				log.Printf("🛡️ [QualityGuard] Rejected corrupted output from Groq %s Key #%d (%s) -> switching model/key", slot.model, slot.keyIndex+1, reason)
+				return "", false, fmt.Errorf("quality guard rejected %s: %s", slot.model, reason)
+			}
+			globalPromptCache.recordUsage(promptTok, cachedTok, prefixHash, prefixTok)
 			remTok := -1
 			if rawRem := strings.TrimSpace(headers.Get("x-ratelimit-remaining-tokens")); rawRem != "" {
 				if parsedRem, pErr := strconv.Atoi(rawRem); pErr == nil {
@@ -2092,6 +2159,9 @@ func callGroqPoolWithHistory(groqKeys []string, temperature float64, sysPrompt s
 			}
 			resetTok := parseResetDuration(headers.Get("x-ratelimit-reset-tokens"))
 			groqPool.recordSuccess(slot.keyHash, slot.model, tokens, remTok, resetTok)
+			if cachedTok > 0 {
+				log.Printf("⚡ [Groq Token Cache HIT] %s | cached=%d / prompt=%d tokens", slot.model, cachedTok, promptTok)
+			}
 			return text, true, nil
 		}
 
@@ -2143,47 +2213,53 @@ func callGroqPoolWithHistory(groqKeys []string, temperature float64, sysPrompt s
 	if lastErr != nil {
 		return "", lastErr
 	}
-	return "", fmt.Errorf("all Groq keys and models (qwen/qwen3.8-27b, openai/gpt-oss-20b, openai/gpt-oss-120b) are currently rate-limited or exhausted for today")
+	return "", fmt.Errorf("all locked Groq text models (openai/gpt-oss-120b, openai/gpt-oss-20b) are currently rate-limited or exhausted")
 }
 
-func callGroqSingleModel(apiKey, model string, temperature float64, messages []ChatMessage, jsonMode bool) (string, int64, int, http.Header, []byte, error) {
+func callGroqSingleModel(apiKey, model string, temperature float64, messages []ChatMessage, jsonMode bool) (string, int64, int64, int64, int, http.Header, []byte, error) {
 	const endpoint = "https://api.groq.com/openai/v1/chat/completions"
 
-	maxTokens := 600
-	if !jsonMode {
-		maxTokens = 320
+	// Strict runtime allowlist guard: NEVER call any Groq model outside openai/gpt-oss-120b & openai/gpt-oss-20b
+	if !isGroqModelAllowed(model) {
+		return "", 0, 0, 0, http.StatusBadRequest, nil, nil, fmt.Errorf("blocked unauthorized groq model %q", model)
 	}
 
-	doRequest := func(minimal bool) (string, int64, int, http.Header, []byte, error) {
+	// gpt-oss reasoning models count low reasoning tokens inside max_completion_tokens;
+	// 900 (JSON) / 600 (plain) guarantees zero mid-JSON truncation while keeping output concise.
+	maxTokens := 900
+	if !jsonMode {
+		maxTokens = 600
+	}
+
+	doRequest := func(minimal bool) (string, int64, int64, int64, int, http.Header, []byte, error) {
 		payload := map[string]interface{}{
 			"model":                 model,
 			"messages":              messages,
 			"temperature":           temperature,
+			"top_p":                 0.85,
 			"max_completion_tokens": maxTokens,
 		}
 		if !minimal {
 			if jsonMode {
 				payload["response_format"] = map[string]string{"type": "json_object"}
 			}
-			// Keep reasoning overhead minimal on gpt-oss models so TPD lasts 3x-5x longer!
-			if strings.HasPrefix(model, "openai/gpt-oss") {
-				payload["reasoning_effort"] = "low"
-			}
+			// Keep reasoning overhead minimal on gpt-oss models so TPD lasts 3x-5x longer & replies stay crisp!
+			payload["reasoning_effort"] = "low"
 		}
 
 		bodyBytes, _ := json.Marshal(payload)
 		req, err := http.NewRequest("POST", endpoint, bytes.NewBuffer(bodyBytes))
 		if err != nil {
-			return "", 0, 0, nil, nil, err
+			return "", 0, 0, 0, 0, nil, nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+apiKey)
-		req.Header.Set("User-Agent", "VendorWhatsAppBotNode/2.3")
+		req.Header.Set("User-Agent", "VendorWhatsAppBotNode/5.0")
 
-		client := &http.Client{Timeout: 18 * time.Second}
+		client := &http.Client{Timeout: 22 * time.Second}
 		resp, err := client.Do(req)
 		if err != nil {
-			return "", 0, 0, nil, nil, err
+			return "", 0, 0, 0, 0, nil, nil, err
 		}
 		respBytes, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
@@ -2196,127 +2272,30 @@ func callGroqSingleModel(apiKey, model string, temperature float64, messages []C
 					} `json:"message"`
 				} `json:"choices"`
 				Usage struct {
-					TotalTokens int64 `json:"total_tokens"`
+					PromptTokens        int64 `json:"prompt_tokens"`
+					TotalTokens         int64 `json:"total_tokens"`
+					PromptTokensDetails struct {
+						CachedTokens int64 `json:"cached_tokens"`
+					} `json:"prompt_tokens_details"`
 				} `json:"usage"`
 			}
 			if err := json.Unmarshal(respBytes, &result); err == nil && len(result.Choices) > 0 {
 				content := stripThinkBlocks(result.Choices[0].Message.Content)
 				if content != "" {
-					return content, result.Usage.TotalTokens, resp.StatusCode, resp.Header, respBytes, nil
+					return content, result.Usage.TotalTokens, result.Usage.PromptTokens, result.Usage.PromptTokensDetails.CachedTokens, resp.StatusCode, resp.Header, respBytes, nil
 				}
 			}
-			return "", result.Usage.TotalTokens, resp.StatusCode, resp.Header, respBytes, fmt.Errorf("empty content from groq model %s", model)
+			return "", result.Usage.TotalTokens, result.Usage.PromptTokens, result.Usage.PromptTokensDetails.CachedTokens, resp.StatusCode, resp.Header, respBytes, fmt.Errorf("empty content from groq model %s", model)
 		}
-		return "", 0, resp.StatusCode, resp.Header, respBytes, fmt.Errorf("groq model %s returned status %d", model, resp.StatusCode)
+		return "", 0, 0, 0, resp.StatusCode, resp.Header, respBytes, fmt.Errorf("groq model %s returned status %d", model, resp.StatusCode)
 	}
 
-	text, tokens, status, headers, body, err := doRequest(false)
+	text, tokens, pTok, cTok, status, headers, body, err := doRequest(false)
 	// If a specific Groq model rejects json_object or reasoning_effort with HTTP 400, retry once with clean payload
 	if err != nil && status == http.StatusBadRequest {
 		return doRequest(true)
 	}
-	return text, tokens, status, headers, body, err
-}
-
-func callNonGroqModelWithHistory(provider, model string, temperature float64, apiKey, sysPrompt string, history []ChatMessage, jsonMode bool) (string, error) {
-	prov := strings.ToLower(strings.TrimSpace(provider))
-	if prov == "chatgpt" {
-		prov = "openai"
-	}
-	if strings.HasPrefix(apiKey, "sk-or-") {
-		prov = "openrouter"
-	} else if strings.HasPrefix(apiKey, "sk-") && prov != "deepseek" {
-		prov = "openai"
-	} else if strings.HasPrefix(apiKey, "AIzaSy") {
-		prov = "gemini"
-	}
-
-	cleanModel := strings.TrimSpace(model)
-	if isNumericOrPhone(cleanModel) {
-		cleanModel = ""
-	}
-
-	if prov == "gemini" {
-		return callGeminiAPIWithHistory(apiKey, cleanModel, temperature, sysPrompt, history, jsonMode)
-	}
-	return callOpenAIFormatWithHistory(prov, cleanModel, temperature, apiKey, sysPrompt, history, jsonMode)
-}
-
-func callOpenAIFormatWithHistory(provider, model string, temperature float64, apiKey, sysPrompt string, history []ChatMessage, jsonMode bool) (string, error) {
-	endpoint := "https://api.openai.com/v1/chat/completions"
-	var candidateModels []string
-
-	switch provider {
-	case "openai":
-		endpoint = "https://api.openai.com/v1/chat/completions"
-		candidateModels = []string{"gpt-4o-mini", "gpt-4o"}
-	case "deepseek":
-		endpoint = "https://api.deepseek.com/chat/completions"
-		candidateModels = []string{"deepseek-chat"}
-	case "openrouter":
-		endpoint = "https://openrouter.ai/api/v1/chat/completions"
-		candidateModels = []string{"meta-llama/llama-3.1-8b-instruct:free"}
-	default:
-		endpoint = "https://api.openai.com/v1/chat/completions"
-		candidateModels = []string{"gpt-4o-mini"}
-	}
-
-	if model != "" && !isNumericOrPhone(model) {
-		candidateModels = append([]string{model}, candidateModels...)
-	}
-
-	messages := buildOpenAIMessages(sysPrompt, history)
-
-	var lastErr error
-	for _, m := range candidateModels {
-		payload := map[string]interface{}{
-			"model":       m,
-			"messages":    messages,
-			"temperature": temperature,
-			"max_tokens":  600,
-		}
-		if jsonMode && (provider == "openai" || provider == "deepseek") {
-			payload["response_format"] = map[string]string{"type": "json_object"}
-		}
-		body, _ := json.Marshal(payload)
-
-		req, err := http.NewRequest("POST", endpoint, bytes.NewBuffer(body))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-		req.Header.Set("User-Agent", "VendorWhatsAppBotNode/2.3")
-
-		client := &http.Client{Timeout: 15 * time.Second}
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		respBytes, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-
-		if resp.StatusCode == http.StatusOK {
-			var result struct {
-				Choices []struct {
-					Message struct {
-						Content string `json:"content"`
-					} `json:"message"`
-				} `json:"choices"`
-			}
-			if err := json.Unmarshal(respBytes, &result); err == nil && len(result.Choices) > 0 && result.Choices[0].Message.Content != "" {
-				return stripThinkBlocks(result.Choices[0].Message.Content), nil
-			}
-		}
-		lastErr = fmt.Errorf("model %s returned status %d", m, resp.StatusCode)
-	}
-
-	if lastErr != nil {
-		return "", lastErr
-	}
-	return "", fmt.Errorf("empty AI reply received")
+	return text, tokens, pTok, cTok, status, headers, body, err
 }
 
 func callGeminiAPIWithHistory(apiKey, _ string, temperature float64, sysPrompt string, history []ChatMessage, jsonMode bool) (string, error) {
@@ -2335,12 +2314,25 @@ func callGeminiPoolWithHistory(geminiKeys []string, temperature float64, sysProm
 	}
 
 	ready, rpmDelayed := geminiPool.buildCandidates(geminiKeys)
+	prefixHash := sha256ShortHex(sysPrompt)
+	prefixTok := estimateTokenCount(sysPrompt)
 	var lastErr error
 
 	trySlot := func(slot geminiCandidateSlot) (string, bool, error) {
-		text, tokens, status, headers, body, err := callGeminiSingleModel(slot.apiKey, slot.model, temperature, sysPrompt, history, jsonMode)
+		text, tokens, promptTok, cachedTok, status, headers, body, err := callGeminiSingleModel(slot.apiKey, slot.model, temperature, sysPrompt, history, jsonMode)
 		if err == nil && strings.TrimSpace(text) != "" {
+			if okQual, reason := validateRawModelOutput(text, jsonMode); !okQual {
+				globalPromptCache.recordQualityReject()
+				geminiPool.markRPMCooldown(slot.keyHash, slot.model, 2*time.Minute)
+				log.Printf("🛡️ [QualityGuard] Rejected corrupted output from Gemini Priority #%d (%s) Key #%d (%s) -> switching to next model",
+					slot.priority+1, slot.model, slot.keyIndex+1, reason)
+				return "", false, fmt.Errorf("quality guard rejected %s: %s", slot.model, reason)
+			}
+			globalPromptCache.recordUsage(promptTok, cachedTok, prefixHash, prefixTok)
 			geminiPool.recordSuccess(slot.keyHash, slot.model, tokens)
+			if cachedTok > 0 {
+				log.Printf("💾 [Gemini Token Cache HIT] %s | cached=%d / prompt=%d tokens", slot.model, cachedTok, promptTok)
+			}
 			return text, true, nil
 		}
 
@@ -2396,7 +2388,7 @@ func callGeminiPoolWithHistory(geminiKeys []string, temperature float64, sysProm
 	return "", fmt.Errorf("all Gemini priority models (gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemma-4-26b-a4b-it, gemma-4-31b-it) are currently rate-limited or exhausted")
 }
 
-func buildGeminiContents(sysPrompt string, history []ChatMessage, foldSystemIntoUser bool) []map[string]interface{} {
+func buildGeminiContents(sysPrompt string, history []ChatMessage, foldSystemIntoUser bool, addGemmaJSONAnchor bool) []map[string]interface{} {
 	type msgPair struct {
 		role string
 		text string
@@ -2428,6 +2420,9 @@ func buildGeminiContents(sysPrompt string, history []ChatMessage, foldSystemInto
 			merged = append([]msgPair{{role: "user", text: prefix + "Please follow the system instructions."}}, merged...)
 		}
 	}
+	if addGemmaJSONAnchor && len(merged) > 0 && merged[len(merged)-1].role == "user" {
+		merged[len(merged)-1].text += "\n\n[FORMAT]: Respond ONLY with valid raw JSON (no markdown fences): {\"ai_reply_text\":\"...\",\"quote_reply\":false,\"actions\":[]}"
+	}
 
 	contents := make([]map[string]interface{}, 0, len(merged))
 	for _, item := range merged {
@@ -2439,27 +2434,63 @@ func buildGeminiContents(sysPrompt string, history []ChatMessage, foldSystemInto
 	return contents
 }
 
-func callGeminiSingleModel(apiKey, model string, temperature float64, sysPrompt string, history []ChatMessage, jsonMode bool) (string, int64, int, http.Header, []byte, error) {
+func callGeminiSingleModel(apiKey, model string, temperature float64, sysPrompt string, history []ChatMessage, jsonMode bool) (string, int64, int64, int64, int, http.Header, []byte, error) {
+	// Strict runtime allowlist guard: NEVER call any Gemini/Gemma model outside the 4 locked priority models
+	if !isGeminiModelAllowed(model) {
+		return "", 0, 0, 0, http.StatusBadRequest, nil, nil, fmt.Errorf("blocked unauthorized gemini model %q", model)
+	}
+
 	isGemma := strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gemma-")
 	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, apiKey)
 
-	doRequest := func(compatMode bool) (string, int64, int, http.Header, []byte, error) {
+	maxOut := 820
+	if !jsonMode {
+		maxOut = 520
+	}
+	if isGemma {
+		if temperature > 0.28 {
+			temperature = 0.25
+		}
+		if jsonMode {
+			maxOut = 700
+		}
+	}
+
+	// Try Gemini Explicit Context Cache for Flash-Lite models with large static system prompt
+	cachedContentName := ""
+	if !isGemma && strings.TrimSpace(sysPrompt) != "" {
+		cachedContentName = globalPromptCache.getOrCreateGeminiCachedContent(apiKey, model, sysPrompt)
+	}
+
+	doRequest := func(compatMode bool, useCacheName string, useMinimalThinking bool) (string, int64, int64, int64, int, http.Header, []byte, error) {
 		foldSystem := isGemma || compatMode
-		contents := buildGeminiContents(sysPrompt, history, foldSystem)
+		if useCacheName != "" {
+			foldSystem = false
+		}
+		contents := buildGeminiContents(sysPrompt, history, foldSystem, isGemma && jsonMode)
 
 		genCfg := map[string]interface{}{
 			"temperature":     temperature,
-			"maxOutputTokens": 600,
+			"topP":            0.85,
+			"maxOutputTokens": maxOut,
 		}
 		if jsonMode && !isGemma && !compatMode {
 			genCfg["response_mime_type"] = "application/json"
+		}
+		// Keep Flash-Lite thinking MINIMAL to prevent wasted reasoning tokens & cut latency/cost
+		if !isGemma && !compatMode && useMinimalThinking {
+			genCfg["thinkingConfig"] = map[string]interface{}{
+				"thinkingLevel": "MINIMAL",
+			}
 		}
 
 		payload := map[string]interface{}{
 			"contents":         contents,
 			"generationConfig": genCfg,
 		}
-		if !foldSystem && strings.TrimSpace(sysPrompt) != "" {
+		if useCacheName != "" {
+			payload["cachedContent"] = useCacheName
+		} else if !foldSystem && strings.TrimSpace(sysPrompt) != "" {
 			payload["system_instruction"] = map[string]interface{}{
 				"parts": []map[string]string{{"text": sysPrompt}},
 			}
@@ -2468,15 +2499,15 @@ func callGeminiSingleModel(apiKey, model string, temperature float64, sysPrompt 
 		bodyBytes, _ := json.Marshal(payload)
 		req, err := http.NewRequest("POST", endpoint, bytes.NewBuffer(bodyBytes))
 		if err != nil {
-			return "", 0, 0, nil, nil, err
+			return "", 0, 0, 0, 0, nil, nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "VendorWhatsAppBotNode/2.5")
+		req.Header.Set("User-Agent", "VendorWhatsAppBotNode/5.0")
 
-		client := &http.Client{Timeout: 18 * time.Second}
+		client := &http.Client{Timeout: 20 * time.Second}
 		resp, err := client.Do(req)
 		if err != nil {
-			return "", 0, 0, nil, nil, err
+			return "", 0, 0, 0, 0, nil, nil, err
 		}
 		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 		resp.Body.Close()
@@ -2491,7 +2522,9 @@ func callGeminiSingleModel(apiKey, model string, temperature float64, sysPrompt 
 					} `json:"content"`
 				} `json:"candidates"`
 				UsageMetadata struct {
-					TotalTokenCount int64 `json:"totalTokenCount"`
+					PromptTokenCount        int64 `json:"promptTokenCount"`
+					CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+					TotalTokenCount         int64 `json:"totalTokenCount"`
 				} `json:"usageMetadata"`
 			}
 			if err := json.Unmarshal(respBytes, &result); err == nil && len(result.Candidates) > 0 {
@@ -2503,18 +2536,27 @@ func callGeminiSingleModel(apiKey, model string, temperature float64, sysPrompt 
 				}
 				content := stripThinkBlocks(strings.Join(outParts, "\n"))
 				if content != "" {
-					return content, result.UsageMetadata.TotalTokenCount, resp.StatusCode, resp.Header, respBytes, nil
+					return content, result.UsageMetadata.TotalTokenCount, result.UsageMetadata.PromptTokenCount, result.UsageMetadata.CachedContentTokenCount, resp.StatusCode, resp.Header, respBytes, nil
 				}
 			}
-			return "", result.UsageMetadata.TotalTokenCount, resp.StatusCode, resp.Header, respBytes, fmt.Errorf("empty content from gemini model %s", model)
+			return "", result.UsageMetadata.TotalTokenCount, result.UsageMetadata.PromptTokenCount, result.UsageMetadata.CachedContentTokenCount, resp.StatusCode, resp.Header, respBytes, fmt.Errorf("empty content from gemini model %s", model)
 		}
-		return "", 0, resp.StatusCode, resp.Header, respBytes, fmt.Errorf("gemini status %d for model %s", resp.StatusCode, model)
+		return "", 0, 0, 0, resp.StatusCode, resp.Header, respBytes, fmt.Errorf("gemini status %d for model %s", resp.StatusCode, model)
 	}
 
-	text, tokens, status, headers, body, err := doRequest(false)
-	// If a Gemini/Gemma model rejects system_instruction or response_mime_type with HTTP 400, retry once in compat mode
-	if err != nil && status == http.StatusBadRequest && !isGemma {
-		return doRequest(true)
+	text, tokens, pTok, cTok, status, headers, body, err := doRequest(false, cachedContentName, !isGemma)
+	// If explicit cachedContent expired or was rejected, evict it and retry once with direct system_instruction
+	if err != nil && cachedContentName != "" && (status == http.StatusBadRequest || status == http.StatusNotFound) {
+		globalPromptCache.invalidateGeminiCache(apiKey, model, sysPrompt)
+		text, tokens, pTok, cTok, status, headers, body, err = doRequest(false, "", !isGemma)
 	}
-	return text, tokens, status, headers, body, err
+	// If model rejects thinkingConfig with HTTP 400, retry cleanly keeping system_instruction + json_mode
+	if err != nil && status == http.StatusBadRequest && !isGemma {
+		text, tokens, pTok, cTok, status, headers, body, err = doRequest(false, "", false)
+	}
+	// Final compat retry if model rejects system_instruction or response_mime_type
+	if err != nil && status == http.StatusBadRequest && !isGemma {
+		return doRequest(true, "", false)
+	}
+	return text, tokens, pTok, cTok, status, headers, body, err
 }

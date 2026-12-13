@@ -711,7 +711,9 @@ func BuildSmartCatalogContextAliased(userMsg string, history []ChatMessage, cart
 	}
 
 	var sb strings.Builder
-	sb.WriteString("CATS: " + strings.Join(catSummary, ", ") + "\n")
+	// Note: Full category list & store highlights already live in the cached static system prefix.
+	// Only append CATS inside dynamic turn when explicitly needed (multi-item / menu / search hints).
+	catsLine := "CATS: " + strings.Join(catSummary, ", ") + "\n"
 
 	// Collect active cart products (always retained so AI can update/remove cart items accurately)
 	cartProds := make([]ramstore.Product, 0, len(cartProductIDs))
@@ -736,6 +738,7 @@ func BuildSmartCatalogContextAliased(userMsg string, history []ChatMessage, cart
 	// Small catalog (<= 15 items): dump ALL compactly ONLY when customer explicitly asks for menu/all items;
 	// otherwise let precision matching below send ONLY the 1-6 relevant items (saves 200-350 tokens!).
 	if len(products) <= 15 && IsExplicitFullMenuRequest(userMsg) {
+		sb.WriteString(catsLine)
 		sb.WriteString("INV(id|name|₹price|vars):\n")
 		for _, p := range products {
 			sb.WriteString(formatCompactProductLineAliased(p, aliases) + "\n")
@@ -881,7 +884,7 @@ func BuildSmartCatalogContextAliased(userMsg string, history []ChatMessage, cart
 		})
 	}
 
-	const maxSingleQueryItems = 10
+	const maxSingleQueryItems = 6
 	for _, sp := range scored {
 		if len(selected) >= maxSingleQueryItems {
 			break
@@ -890,12 +893,19 @@ func BuildSmartCatalogContextAliased(userMsg string, history []ChatMessage, cart
 		selected = append(selected, sp.ip.prod)
 	}
 
-	// If zero direct keyword hits (e.g. menu ask or indirect need like "guest aa rahe hain"),
-	// include a lean diverse sample (max 5 items, or up to 10 on explicit menu ask) + search_catalog hint!
+	// Ultra-low-token greeting/general-chat optimization:
+	// If there are NO direct product tokens, NO active cart items, and NO explicit menu request
+	// (e.g. "Hi", "Namaste", "Ok", "Thanks"), skip dynamic catalog injection completely —
+	// the cached static system prompt ALREADY contains Available Categories & Popular Store Highlights!
+	if len(selected) == 0 && len(tokens) == 0 && !IsExplicitFullMenuRequest(userMsg) {
+		return ""
+	}
+
+	// On explicit menu request (or indirect need with tokens & zero direct hits), send a compact diverse sample
 	if len(selected) == 0 || (len(scored) == 0 && IsExplicitFullMenuRequest(userMsg)) {
-		maxShow := 5
+		maxShow := 4
 		if IsExplicitFullMenuRequest(userMsg) {
-			maxShow = 10
+			maxShow = 8
 		}
 		round := 0
 		for len(selected) < maxShow {
@@ -921,12 +931,15 @@ func BuildSmartCatalogContextAliased(userMsg string, history []ChatMessage, cart
 		}
 	}
 
+	if len(scored) == 0 && len(tokens) > 0 {
+		sb.WriteString(catsLine)
+	}
 	sb.WriteString(fmt.Sprintf("INV(%d/%d; id|name|₹price|vars):\n", len(selected), len(products)))
 	for _, p := range selected {
 		sb.WriteString(formatCompactProductLineAliased(p, aliases) + "\n")
 	}
 	if len(scored) == 0 && len(tokens) > 0 {
-		sb.WriteString("HINT: 0 direct hits. If indirect need, call search_catalog with keywords/CATS.")
+		sb.WriteString("HINT: 0 direct hits. If customer describes a need, call search_catalog with keywords/CATS.")
 	}
 	return strings.TrimSpace(sb.String())
 }

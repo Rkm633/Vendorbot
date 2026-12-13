@@ -17,29 +17,15 @@ window._aiSyncedStoreContext = window._aiSyncedStoreContext || {
 };
 
 const MODEL_PRESETS_BY_PROVIDER = {
-    Groq: [
-        { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B (Recommended)' },
-        { id: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B Instant (Ultra Fast)' },
-        { id: 'mixtral-8x7b-32768', label: 'Mixtral 8x7B' }
-    ],
     Gemini: [
-        { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Recommended)' },
-        { id: 'gemini-1.5-flash', label: 'Gemini 1.5 Flash' },
-        { id: 'gemini-1.5-pro', label: 'Gemini 1.5 Pro' }
+        { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Priority #1)' },
+        { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite (Priority #2)' },
+        { id: 'gemma-4-26b-a4b-it', label: 'Gemma 4 26B (Priority #3)' },
+        { id: 'gemma-4-31b-it', label: 'Gemma 4 31B (Priority #4)' }
     ],
-    ChatGPT: [
-        { id: 'gpt-4o-mini', label: 'GPT-4o Mini (Fast & Economic)' },
-        { id: 'gpt-4o', label: 'GPT-4o Omni' },
-        { id: 'gpt-4-turbo', label: 'GPT-4 Turbo' }
-    ],
-    DeepSeek: [
-        { id: 'deepseek-chat', label: 'DeepSeek V3 Chat' },
-        { id: 'deepseek-reasoner', label: 'DeepSeek R1 Reasoner' }
-    ],
-    OpenRouter: [
-        { id: 'meta-llama/llama-3.3-70b-instruct', label: 'Llama 3.3 70B Instruct' },
-        { id: 'google/gemini-2.0-flash-001', label: 'Gemini 2.0 Flash' },
-        { id: 'anthropic/claude-3.5-haiku', label: 'Claude 3.5 Haiku' }
+    Groq: [
+        { id: 'openai/gpt-oss-120b', label: 'OpenAI GPT-OSS 120B (Priority #1)' },
+        { id: 'openai/gpt-oss-20b', label: 'OpenAI GPT-OSS 20B (Priority #2)' }
     ]
 };
 
@@ -307,7 +293,7 @@ async function quickToggleAIAutoReply(enabled) {
 async function saveAISettings(isSilentToggle = false) {
     const platform = document.getElementById('ai-platform')?.value || 'Groq';
     const modelInput = document.getElementById('ai-model');
-    const model = modelInput ? modelInput.value.trim() : 'llama-3.3-70b-versatile';
+    const model = modelInput ? modelInput.value.trim() : 'openai/gpt-oss-120b';
     const temperature = parseFloat(document.getElementById('ai-temperature')?.value) || 0.7;
     const notifPhone = document.getElementById('ai-notif-phone')?.value.trim() || '';
     const responseLanguage = document.getElementById('ai-response-language')?.value || 'Hinglish';
@@ -488,7 +474,7 @@ async function loadAISettings() {
         else if (rawProv.includes('openrouter')) matchedProv = 'OpenRouter';
 
         if (platformEl) platformEl.value = matchedProv;
-        if (modelEl) modelEl.value = data.ai_model || data.model || 'llama-3.3-70b-versatile';
+        if (modelEl) modelEl.value = data.ai_model || data.model || 'openai/gpt-oss-120b';
         renderModelPresetChips(matchedProv);
 
         const t = data.ai_temperature ?? data.temperature ?? 0.7;
@@ -571,7 +557,7 @@ async function runAITestSimulation() {
     }
 
     const platform = document.getElementById('ai-platform')?.value || 'Groq';
-    const model = document.getElementById('ai-model')?.value.trim() || 'llama-3.3-70b-versatile';
+    const model = document.getElementById('ai-model')?.value.trim() || 'openai/gpt-oss-120b';
     const temperature = parseFloat(document.getElementById('ai-temperature')?.value) || 0.7;
     const apiKey = (window._savedApiKeys && window._savedApiKeys.length > 0)
         ? window._savedApiKeys.join('\n')
@@ -761,7 +747,7 @@ export function getAIResponderHTML() {
                                 <div class="min-w-0">
                                     <div class="text-[10px] font-mono uppercase tracking-wider text-slate-400">Active LLM Provider</div>
                                     <div id="kpi-ai-engine-label" class="text-xs font-bold text-white font-mono mt-0.5">Groq</div>
-                                    <div id="kpi-ai-model-label" class="text-[10px] text-purple-400 font-mono truncate">llama-3.3-70b-versatile</div>
+                                    <div id="kpi-ai-model-label" class="text-[10px] text-purple-400 font-mono truncate">openai/gpt-oss-120b</div>
                                 </div>
                             </div>
 
@@ -858,7 +844,7 @@ export function getAIResponderHTML() {
 
                                     <div class="space-y-1.5">
                                         <label class="block text-xs font-bold text-slate-300">Model ID (Editable)</label>
-                                        <input type="text" id="ai-model" oninput="updateAIKPIStrip()" placeholder="e.g. llama-3.3-70b-versatile" class="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono text-purple-300 outline-none focus:border-purple-500 placeholder-slate-600">
+                                        <input type="text" id="ai-model" oninput="updateAIKPIStrip()" placeholder="e.g. openai/gpt-oss-120b" class="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono text-purple-300 outline-none focus:border-purple-500 placeholder-slate-600">
                                     </div>
                                 </div>
 

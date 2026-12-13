@@ -813,8 +813,12 @@ func handleWhatsAppEvents(username string, client *whatsmeow.Client, evt interfa
 
 		incomingText := extractMessageText(v.Message)
 
-		// 2. Handle Voice Note / Audio Message (respects in-flight split guard + 1s read delay)
+		// 2. Handle Voice Note / Audio Message (STRICTLY Groq Whisper ONLY: if no Groq key, DO NOT reply)
 		if audMsg := extractIncomingAudioMessage(v.Message); audMsg != nil {
+			if !HasGroqAPIKey(username) {
+				log.Printf("🔇 [Audio Ignored] No Groq API key configured for @%s — skipping voice note from +%s (Groq Whisper only)", username, senderPhone)
+				return
+			}
 			handleIncomingCustomerTurn(username, client, v.Info.ID, v.Info.Timestamp, v.Info.Chat, v.Info.Sender, v.Message, senderPhone, "", audMsg)
 			return
 		}
@@ -933,18 +937,23 @@ func processSingleCustomerTurn(username string, client *whatsmeow.Client, msgID 
 	_ = client.MarkRead(ctxRead, []types.MessageID{msgID}, msgTime, chatJID, senderJID)
 	cancelRead()
 
-	// Transcribe voice note only after turn lock & 1s delay
+	// Transcribe voice note STRICTLY via Groq Whisper pool (whisper-large-v3-turbo / whisper-large-v3).
+	// If no Groq API key is configured (or transcription fails), DO NOT send any reply.
 	if audMsg != nil {
+		if !HasGroqAPIKey(username) {
+			log.Printf("🔇 [Audio Ignored] No Groq API key configured — no reply sent for voice note from +%s", phone)
+			return
+		}
 		audioBytes, dlErr := client.Download(context.Background(), audMsg)
 		transcript := ""
 		if dlErr == nil && len(audioBytes) > 0 {
 			transcript = transcribeVoiceNoteGroq(username, audioBytes, int(audMsg.GetSeconds()))
 		}
-		if transcript != "" {
-			text = fmt.Sprintf("[Customer Voice Note]: %s", transcript)
-		} else {
-			text = fmt.Sprintf("[Customer sent a %ds Voice Note. Politely ask them to type the product name or order detail if anything is unclear.]", audMsg.GetSeconds())
+		if strings.TrimSpace(transcript) == "" {
+			log.Printf("🔇 [Audio Skipped] Groq Whisper returned empty transcript for +%s — no reply sent", phone)
+			return
 		}
+		text = fmt.Sprintf("[Customer Voice Note]: %s", strings.TrimSpace(transcript))
 	}
 
 	if strings.TrimSpace(text) == "" {

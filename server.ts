@@ -5,7 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import QRCode from 'qrcode';
 import sharp from 'sharp';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 
 // CRITICAL for Render Free Tier 512MB RAM: disable libvips persistent decoded bitmap cache
 sharp.cache(false);
@@ -14,7 +14,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = Number(process.env.PORT || 3000);
+const PORT = 3000;
 
 app.use(cors());
 app.use(express.json({ limit: '12mb' }));
@@ -107,6 +107,7 @@ interface SubscriptionPlan {
   monthly_price: number;
   yearly_price: number;
   validity_days: number;
+  description?: string;
 }
 
 interface ManagedVendor {
@@ -1387,6 +1388,7 @@ function applyVendorManagementSection(vmRaw: Record<string, any>): void {
         monthly_price: parseFlexNumber(firstDefined(p, 'monthly_price', 'price'), 0),
         yearly_price: parseFlexNumber(firstDefined(p, 'yearly_price'), 0),
         validity_days: Math.round(parseFlexNumber(firstDefined(p, 'validity_days', 'duration_days'), 30)),
+        description: parseFlexString(firstDefined(p, 'description', 'summary')),
       }))
       .filter((p) => Boolean(p.id || p.name));
   }
@@ -2575,16 +2577,16 @@ async function submitWhatsAppOrderToCentral(phone: string, requestedMode: string
 }
 
 // =============================================================================
-// 4. OCTOPUS AGENTIC AI ENGINE (Groq 3-Model TPD/TPM Pool + Smart Token RAG)
+// 4. OCTOPUS AGENTIC AI ENGINE v5 (Strict Model Lockdown + Sticky Cache Pools)
 // =============================================================================
 
+// Strictly active Groq text models ONLY (Priority #1 -> #2). NEVER Qwen/Llama/other!
 const GROQ_ALLOWED_MODELS = [
-  'qwen/qwen3.8-27b',
-  'openai/gpt-oss-20b',
   'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
 ] as const;
 
-// Strictly ordered Gemini API priority ladder (applied whenever a Gemini API key is used):
+// Strictly ordered Gemini API priority ladder ONLY (Priority #1 -> #4):
 // 1st: gemini-3.5-flash-lite | 2nd: gemini-3.1-flash-lite | 3rd: Gemma 4 26B | 4th: Gemma 4 31B
 const GEMINI_PRIORITY_MODELS = [
   'gemini-3.5-flash-lite',
@@ -2593,13 +2595,13 @@ const GEMINI_PRIORITY_MODELS = [
   'gemma-4-31b-it',
 ] as const;
 
-// Strictly active Groq Whisper audio models ONLY for audio transcription
+// Strictly active Groq Whisper audio models ONLY for audio transcription (Groq-only!)
 const GROQ_AUDIO_MODELS = [
   'whisper-large-v3-turbo',
   'whisper-large-v3',
 ] as const;
 
-const MAX_LLM_HISTORY_MESSAGES = 6;
+const MAX_LLM_HISTORY_MESSAGES = 4;
 
 interface GroqSlotState {
   tpmCooldownUntil: number;
@@ -2630,10 +2632,10 @@ interface GroqAudioSlotState {
 }
 
 const groqSlotStates = new Map<string, GroqSlotState>();
-let groqPoolCursor = 0;
+const groqStickyKeyByModel = new Map<string, string>();
 
 const geminiSlotStates = new Map<string, GeminiSlotState>();
-let geminiKeyCursor = 0;
+const geminiStickyKeyByModel = new Map<string, string>();
 
 const groqAudioSlotStates = new Map<string, GroqAudioSlotState>();
 let groqAudioPoolCursor = 0;
@@ -3201,7 +3203,7 @@ function buildSmartCompactInventory(
 
   const cartProds = inStockProducts.filter((p) => cartProductIDs.has(p.id));
   if (isPureCheckoutOrProfileMessage(query, cartProds.length > 0)) {
-    return `CATS: ${catSummary}\nINV(checkout mode — cart items only):\n${cartProds.map((p) => formatCompactProductLine(p, aliases)).join('\n')}`;
+    return `INV(checkout mode — cart items only):\n${cartProds.map((p) => formatCompactProductLine(p, aliases)).join('\n')}`;
   }
 
   // Small catalog (<= 15 items): dump ALL compactly ONLY when customer explicitly asks for menu/all items;
@@ -3256,7 +3258,7 @@ function buildSmartCompactInventory(
     }
 
     if (clearLines.length > 0 || optionLines.length > 0) {
-      const parts = [`CATS: ${catSummary}`, `MULTI_ITEM_MATCH(${clearLines.length + optionLines.length} lines matched from ${inStockProducts.length} in-stock):`];
+      const parts = [`MULTI_ITEM_MATCH(${clearLines.length + optionLines.length} lines matched from ${inStockProducts.length} in-stock):`];
       if (clearLines.length > 0) parts.push(`CLEAR_MATCH(ready to add):\n${clearLines.join('\n')}`);
       if (optionLines.length > 0) parts.push(`VARIETY_OPTIONS(ask/pick best):\n${optionLines.join('\n')}`);
       if (unmatched.length > 0) parts.push(`UNMATCHED(use search_catalog if indirect need, else inform): ${unmatched.join(', ')}`);
@@ -3287,13 +3289,19 @@ function buildSmartCompactInventory(
       : [];
 
   for (const item of scored) {
-    if (selected.length >= 10) break;
+    if (selected.length >= 6) break;
     selectedIds.add(item.ip.p.id);
     selected.push(item.ip.p);
   }
 
+  // Ultra-low-token greeting/general-chat optimization:
+  // Static cached prefix already contains Available Categories & Popular Highlights!
+  if (selected.length === 0 && tokens.length === 0 && !isExplicitFullMenuRequest(query)) {
+    return '';
+  }
+
   if (selected.length === 0 || (scored.length === 0 && isExplicitFullMenuRequest(query))) {
-    const maxShow = isExplicitFullMenuRequest(query) ? 10 : 5;
+    const maxShow = isExplicitFullMenuRequest(query) ? 8 : 4;
     const cats = Array.from(catBuckets.values());
     let round = 0;
     while (selected.length < maxShow) {
@@ -3314,11 +3322,12 @@ function buildSmartCompactInventory(
     }
   }
 
+  const catsPrefix = scored.length === 0 && tokens.length > 0 ? `CATS: ${catSummary}\n` : '';
   const hint =
     scored.length === 0 && tokens.length > 0
-      ? '\nHINT: 0 direct hits. If indirect need, call search_catalog with keywords/CATS.'
+      ? '\nHINT: 0 direct hits. If customer describes a need, call search_catalog with keywords/CATS.'
       : '';
-  return `CATS: ${catSummary}\nINV(${selected.length}/${inStockProducts.length}; id|name|₹price|vars):\n${selected.map((p) => formatCompactProductLine(p, aliases)).join('\n')}${hint}`;
+  return `${catsPrefix}INV(${selected.length}/${inStockProducts.length}; id|name|₹price|vars):\n${selected.map((p) => formatCompactProductLine(p, aliases)).join('\n')}${hint}`;
 }
 
 function executeSearchCatalogHand(inStockProducts: Product[], queries: string[], categories: string[], aliases?: ProductAliasMap): string {
@@ -3347,110 +3356,233 @@ function executeSearchCatalogHand(inStockProducts: Product[], queries: string[],
 }
 
 // =============================================================================
-// MICRO-CAPSULE ADAPTIVE CONTEXT ENGINE (MCACE v3 — Mirrors Go micro_capsule.go)
+// STATIC PREFIX TOKEN CACHE + PROFESSIONAL MARKETING/SALES & VENDOR MANAGER (v4)
 // =============================================================================
 
-type TurnCapsule = 'GREETING' | 'CHITCHAT_INFO' | 'PAYMENT_PENDING' | 'CHECKOUT' | 'SHOPPING';
-
-const PURE_GREETING_WORDS = new Set([
-  'hi', 'hii', 'hiii', 'hiiii', 'hey', 'heyy', 'hello', 'helo', 'hlo', 'hlw', 'hola', 'yo',
-  'namaste', 'namaskar', 'namastey', 'pranam', 'pranaam', 'ram', 'radhe', 'jai', 'shri',
-  'salam', 'salaam', 'assalam', 'assalamu', 'alaikum', 'walaikum', 'sat', 'akal',
-  'good', 'morning', 'afternoon', 'evening', 'night', 'gm', 'gn',
-  'ji', 'sir', 'madam', 'mam', 'maam', 'bhai', 'bhaiya', 'bro', 'didi', 'boss', 'friend', 'dear',
-  'shop', 'store', 'kaise', 'kese', 'ho', 'hai', 'hain', 'aap', 'tum', 'kya', 'haal', 'hal', 'chal', 'chaal',
-  'start', 'test', 'how', 'are', 'you', 'there', 'anyone', 'koi',
-]);
-
-const PURE_ACK_WORDS = new Set([
-  'ok', 'okay', 'okk', 'okkk', 'k', 'kk', 'ji', 'haan', 'han', 'ha', 'yes', 'yep', 'yup',
-  'hmm', 'hm', 'hmmm', 'thik', 'theek', 'thk', 'sahi', 'achha', 'accha', 'acha', 'nice', 'great',
-  'good', 'cool', 'awesome', 'super', 'perfect', 'fine', 'done', 'sure',
-  'thanks', 'thank', 'thankyou', 'ty', 'thx', 'tq', 'dhanyawad', 'dhanyavaad', 'shukriya', 'welcome',
-  'bye', 'byee', 'alvida', 'later', 'baad', 'me', 'mein', 'sir', 'bhai', 'bhaiya', 'bro', 'hai',
-]);
-
-const STORE_INFO_KEYWORDS = new Set([
-  'timing', 'timings', 'time', 'hours', 'open', 'close', 'closed', 'khula', 'khulta', 'khulti', 'band', 'kab',
-  'delivery', 'charge', 'charges', 'fee', 'free', 'radius', 'minimum', 'min', 'policy', 'return', 'refund', 'exchange',
-  'website', 'site', 'link', 'url', 'mall', 'app', 'location', 'address', 'kahan', 'kaha', 'where', 'dukaan', 'dukan',
-  'owner', 'malik', 'manager', 'human', 'agent', 'call', 'contact', 'number', 'support', 'help', 'complaint', 'shikayat',
-  'damaged', 'kharab', 'wrong', 'galat', 'cod', 'cash', 'upi', 'online',
-]);
-
-const SHOPPING_FORCE_WORDS = new Set([
-  'menu', 'list', 'catalog', 'catalogue', 'item', 'items', 'product', 'products', 'saman', 'saaman',
-  'rate', 'rates', 'price', 'prices', 'kitna', 'kitne', 'bhav', 'daam', 'dam',
-  'photo', 'photos', 'pic', 'pics', 'image', 'images', 'dikhao', 'dikha',
-  'chahiye', 'chaiye', 'bhejo', 'bhej', 'dena', 'dedo', 'lana', 'kharidna', 'buy', 'order', 'cart', 'add', 'remove', 'hatao',
-  'available', 'stock', 'milega', 'milta', 'variety', 'brand', 'brands', 'pack', 'packet', 'kg', 'gm', 'litre',
-  'guest', 'mehmaan', 'mehman', 'party', 'snacks', 'nashta', 'breakfast', 'khansi', 'cough', 'dard', 'bukhar', 'fever', 'pooja', 'puja',
-]);
-
-const capsuleTelemetry = {
-  totalTurns: 0,
-  totalEstInTok: 0,
-  perCapsule: {} as Record<string, number>,
+const promptCacheTelemetry = {
+  totalRequests: 0,
+  cacheHitRequests: 0,
+  explicitGeminiHits: 0,
+  totalPromptTokens: 0,
+  totalCachedTokens: 0,
+  lastPrefixHash: '',
+  lastPrefixTokens: 0,
+  qualityGuardRejects: 0,
 };
 
-function classifyTurnCapsule(query: string, currentState: string, hasCart: boolean, hasProdMatch: boolean): TurnCapsule {
-  const toks = tokenizeClean(query);
-  if (hasProdMatch) return 'SHOPPING';
-  const hasShopWord = toks.some((t) => SHOPPING_FORCE_WORDS.has(t));
-  const hasDigit = toks.some((t) => /\d/.test(t));
+const geminiExplicitCacheMap = new Map<string, { name: string; expiresAt: number }>();
+const geminiExplicitDisabledMap = new Map<string, number>();
 
-  if (currentState === 'PAYMENT_PENDING' && !hasShopWord) return 'PAYMENT_PENDING';
-  if (toks.length > 0 && toks.length <= 5 && !hasDigit && !hasShopWord && toks.every((t) => PURE_GREETING_WORDS.has(t))) {
-    return 'GREETING';
-  }
-  if (toks.length === 0 && query.trim() !== '' && !hasCart) return 'GREETING';
-  if (hasCart && isPureCheckoutOrProfileMessage(query, true)) return 'CHECKOUT';
-  if (toks.length > 0 && toks.length <= 4 && !hasDigit && !hasShopWord && toks.every((t) => PURE_ACK_WORDS.has(t))) {
-    return hasCart ? 'CHECKOUT' : 'CHITCHAT_INFO';
-  }
-  if (!hasShopWord && !hasCart && toks.length > 0 && toks.length <= 12 && toks.some((t) => STORE_INFO_KEYWORDS.has(t))) {
-    return 'CHITCHAT_INFO';
-  }
-  return 'SHOPPING';
+function sha256ShortTS(s: string): string {
+  return crypto.createHash('sha256').update(s).digest('hex').slice(0, 24);
 }
 
-function stripDecorForPastTurn(s: string): string {
-  return s
-    .replace(/\r/g, '')
-    .split('\n')
-    .map((ln) => ln.trim().replace(/^[>•\-*\s]+/, ''))
-    .filter(Boolean)
-    .join(' | ')
-    .replace(/[*_~]/g, '')
-    .replace(/\s+/g, ' ')
+function clampSalesTemperatureTS(t: number): number {
+  if (!Number.isFinite(t) || t <= 0) return 0.28;
+  if (t < 0.2) return 0.2;
+  if (t > 0.35) return 0.35;
+  return t;
+}
+
+function sanitizeReplyTextTS(raw: string): string {
+  let s = stripThinkBlocks(String(raw || ''));
+  const unclosedThink = s.toLowerCase().indexOf('<think>');
+  if (unclosedThink !== -1) s = s.slice(0, unclosedThink);
+  s = s
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\\t/g, ' ')
+    .replace(/\\"/g, '"')
+    .replace(/\*\*([^*\n]+)\*\*/g, '*$1*')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
+  return s;
 }
 
-function buildGreetingHighlightsTS(products: Product[]): { catsLine: string; topSample: string } {
-  if (products.length === 0) return { catsLine: '', topSample: '' };
+function validateAIReplyQualityTS(replyText: string, configuredLang: string): { ok: boolean; reason: string } {
+  const s = String(replyText || '').trim();
+  if (!s) return { ok: false, reason: 'empty reply' };
+  const allowArabic = /urdu|arab/i.test(configuredLang || '');
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(s)) {
+    return { ok: false, reason: 'raw control chars' };
+  }
+  if (/[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0E00-\u0E7F\u0370-\u03FF]/.test(s)) {
+    return { ok: false, reason: 'unexpected foreign script characters (CJK/Cyrillic/etc)' };
+  }
+  if (!allowArabic && /[\u0600-\u06FF\u0590-\u05FF]/.test(s)) {
+    return { ok: false, reason: 'unexpected Arabic/Hebrew script' };
+  }
+  const diacritics = (s.match(/[\u0100-\u024F]/g) || []).length;
+  if (diacritics >= 3) {
+    return { ok: false, reason: `excessive Latin diacritic drift (${diacritics})` };
+  }
+  if (/\b[a-z]{2,12}(?:-[a-z]{2,12}){3,}\b/i.test(s)) {
+    return { ok: false, reason: 'hyphenated nonsense token chain' };
+  }
+  if (/\\[a-zA-Z]{2,}:/.test(s)) {
+    return { ok: false, reason: 'corrupted backslash-escape token dump' };
+  }
+  if ((s.match(/\\n/g) || []).length >= 3) {
+    return { ok: false, reason: 'unescaped literal \\n sequences' };
+  }
+  return { ok: true, reason: '' };
+}
+
+function validateRawOutputTS(raw: string, jsonMode: boolean): { ok: boolean; reason: string } {
+  const lang = ramStore.vendor.language || 'Hinglish';
+  if (jsonMode) {
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (!match) return { ok: false, reason: 'missing JSON object' };
+    try {
+      const parsed = JSON.parse(match[0]);
+      const reply = sanitizeReplyTextTS(String(parsed.ai_reply_text || parsed.reply_to_customer || ''));
+      return validateAIReplyQualityTS(reply, lang);
+    } catch {
+      return { ok: false, reason: 'invalid JSON syntax' };
+    }
+  }
+  return validateAIReplyQualityTS(sanitizeReplyTextTS(raw), lang);
+}
+
+function recordPromptCacheUsageTS(promptTokens: number, cachedTokens: number, prefixHash: string, prefixTokens: number): void {
+  promptCacheTelemetry.totalRequests += 1;
+  if (promptTokens > 0) promptCacheTelemetry.totalPromptTokens += promptTokens;
+  if (cachedTokens > 0) {
+    promptCacheTelemetry.totalCachedTokens += cachedTokens;
+    promptCacheTelemetry.cacheHitRequests += 1;
+  }
+  if (prefixHash) promptCacheTelemetry.lastPrefixHash = prefixHash;
+  if (prefixTokens > 0) promptCacheTelemetry.lastPrefixTokens = prefixTokens;
+}
+
+function getPromptCacheStatsTS() {
+  const now = Date.now();
+  let activeCaches = 0;
+  for (const rec of geminiExplicitCacheMap.values()) {
+    if (now < rec.expiresAt) activeCaches += 1;
+  }
+  const hitRate = promptCacheTelemetry.totalRequests > 0
+    ? ((promptCacheTelemetry.cacheHitRequests * 100) / promptCacheTelemetry.totalRequests).toFixed(1)
+    : '0.0';
+  const ratio = promptCacheTelemetry.totalPromptTokens > 0
+    ? ((promptCacheTelemetry.totalCachedTokens * 100) / promptCacheTelemetry.totalPromptTokens).toFixed(1)
+    : '0.0';
+  return {
+    architecture: 'octopus_token_cache_v5_locked',
+    total_requests: promptCacheTelemetry.totalRequests,
+    cache_hit_requests: promptCacheTelemetry.cacheHitRequests,
+    cache_hit_rate_pct: `${hitRate}%`,
+    explicit_gemini_hits: promptCacheTelemetry.explicitGeminiHits,
+    active_gemini_caches: activeCaches,
+    total_prompt_tokens: promptCacheTelemetry.totalPromptTokens,
+    total_cached_tokens: promptCacheTelemetry.totalCachedTokens,
+    cached_token_ratio: `${ratio}%`,
+    static_prefix_hash: promptCacheTelemetry.lastPrefixHash,
+    static_prefix_tokens: promptCacheTelemetry.lastPrefixTokens,
+    quality_guard_rejects: promptCacheTelemetry.qualityGuardRejects,
+  };
+}
+
+let staticStorePromptCacheTS = { fp: '', prompt: '', hash: '', estTokens: 0 };
+
+function buildStaticStoreSalesSystemPromptTS(inStockProducts: Product[]): { prompt: string; hash: string; estTokens: number } {
+  const v = ramStore.vendor;
+  const bName = (v.business_name || 'Our Store').trim();
+  const bType = (v.business_type || 'Retail Store').trim();
+  const lang = (v.language || 'Hinglish').trim();
+  const policies = (v.store_policies || 'Fresh quality products, timely doorstep delivery, and friendly customer support.').trim();
+  const customNote = (ramStore.ai.system_prompt || '').trim();
+
+  const sorted = [...inStockProducts].sort((a, b) => {
+    const cCmp = (a.category || 'General').toLowerCase().localeCompare((b.category || 'General').toLowerCase());
+    if (cCmp !== 0) return cCmp;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  });
   const catCounts = new Map<string, number>();
-  const catFirst = new Map<string, Product>();
-  for (const p of products) {
+  const featured: string[] = [];
+  const fpParts: string[] = [];
+  for (const p of sorted) {
     const c = (p.category || 'General').trim();
-    if (!catCounts.has(c)) catFirst.set(c, p);
     catCounts.set(c, (catCounts.get(c) || 0) + 1);
+    fpParts.push(`${p.id}|${p.name}|${formatRupeeCompact(effectivePrice(p))}`);
+    if (featured.length < 12) {
+      featured.push(`${p.name.trim()} (₹${formatRupeeCompact(effectivePrice(p))})`);
+    }
   }
-  const catEntries = Array.from(catCounts.entries());
-  const catsLine =
-    catEntries.length > 10
-      ? `${catEntries.slice(0, 10).map(([c, n]) => `${c}(${n})`).join(', ')}, +${catEntries.length - 10} more`
-      : catEntries.map(([c, n]) => `${c}(${n})`).join(', ');
-  const picks: string[] = [];
-  for (const p of catFirst.values()) {
-    if (picks.length >= 3) break;
-    picks.push(`${p.name.trim()} ₹${formatRupeeCompact(effectivePrice(p))}`);
+  const catalogSummary =
+    catCounts.size > 0
+      ? `Available Categories: ${Array.from(catCounts.entries()).map(([c, n]) => `${c} (${n})`).join(', ')}\nPopular Store Highlights: ${featured.join(' | ')}`
+      : '';
+
+  const ops: string[] = [];
+  if (v.operating_hours) ops.push(`Store Hours: ${v.operating_hours}`);
+  if (v.estimated_delivery_time) ops.push(`Estimated Delivery: ${v.estimated_delivery_time}`);
+  if (v.min_order_amount > 0) ops.push(`Minimum Order Value: ₹${formatRupeeCompact(v.min_order_amount)}`);
+  if (v.max_delivery_radius_km > 0) {
+    ops.push(`Delivery Radius: up to ${v.max_delivery_radius_km} km (Free up to ${v.free_delivery_radius_km} km; fee ₹${formatRupeeCompact(v.delivery_charge_amount)} beyond)`);
+  } else if (v.delivery_charge_amount > 0) {
+    ops.push(`Delivery Fee: ₹${formatRupeeCompact(v.delivery_charge_amount)}`);
+  } else {
+    ops.push('Delivery Fee: Free local delivery');
   }
-  for (const p of products) {
-    if (picks.length >= 3) break;
-    const entry = `${p.name.trim()} ₹${formatRupeeCompact(effectivePrice(p))}`;
-    if (!picks.includes(entry)) picks.push(entry);
+  const hasOnline = Boolean(ramStore.payment.enabled || ramStore.payment.upi_id || ramStore.payment.paytm_mid);
+  const payModes: string[] = [];
+  if (hasOnline) payModes.push('Online UPI Payment (Instant QR)');
+  if (v.allow_cod) payModes.push('Cash on Delivery (COD)');
+  if (payModes.length === 0) payModes.push('Cash on Delivery (COD)');
+  ops.push(`Accepted Payment Modes: ${payModes.join(' & ')}`);
+  if (v.require_customer_location) ops.push('GPS Location Pin: Required before confirming delivery');
+
+  const fp = sha256ShortTS(`store|${bName}|${bType}|${lang}|${policies}|${customNote}|${ops.join(';')}|${fpParts.join(';')}`);
+  if (staticStorePromptCacheTS.fp === fp && staticStorePromptCacheTS.prompt) {
+    return { prompt: staticStorePromptCacheTS.prompt, hash: staticStorePromptCacheTS.hash, estTokens: staticStorePromptCacheTS.estTokens };
   }
-  return { catsLine, topSample: picks.join(' | ') };
+
+  const prompt = [
+    `You are the trusted senior shopkeeper, marketing specialist, and WhatsApp sales executive for "${bName}" (${bType}).`,
+    `Your job is to make every customer feel genuinely welcomed, respected, and well cared for — just like their favorite neighborhood shopkeeper who knows their products, gives honest recommendations, and makes ordering effortless.`,
+    ``,
+    `STORE PROFILE & POLICIES:`,
+    `- Store Name: ${bName}`,
+    `- Business Type: ${bType}`,
+    `- Primary Language: ${lang}`,
+    `- Store Policies: ${policies}`,
+    ...ops.map((o) => `- ${o}`),
+    catalogSummary ? `\nSTORE CATALOG OVERVIEW:\n${catalogSummary}` : '',
+    customNote ? `\nOWNER SPECIAL INSTRUCTIONS:\n${customNote}` : '',
+    ``,
+    `PROFESSIONAL SALES & MARKETING PROCESS:`,
+    `1. WARM WELCOME & RAPPORT: Greet warmly and respectfully (e.g., "Namaste ji!"). On greetings or open inquiries, welcome them, briefly highlight 3-4 popular categories/items with prices, and politely ask what they would like to order.`,
+    `2. SMART CONSULTATIVE SELLING: Quote ONLY real in-stock products, variants, and exact ₹prices from [LIVE_CATALOG_MATCHES] or [SEARCH_RESULTS]. NEVER invent products or prices. If an item/need is missing from [LIVE_CATALOG_MATCHES], call "search_catalog". When VARIETY_OPTIONS exist, list them neatly and ask which brand/size they prefer.`,
+    `3. EFFORTLESS CART BUILDING: Immediately call "update_cart" using exact short IDs (P1, P2...) when customer confirms items. Confirm added items & subtotal, and ask if they want anything else or want to confirm their order.`,
+    `4. SMOOTH CHECKOUT: Ensure cart + Name + Delivery Address + 10-digit Phone (save via "extract_profile"). Show a clean *Order Summary* and ask payment preference (Online UPI or COD if allowed). Call "submit_order" ONLY when cart + address + payment mode are ready.`,
+    `5. PAYMENT TRUST: NEVER ask for UTR numbers or payment screenshots. Reassure customers that automatic Central Payment Verification confirms UPI payments within seconds.`,
+    ``,
+    `STRICT LANGUAGE & WHATSAPP FORMATTING RULES:`,
+    `- Write clean, natural, grammatically accurate ${lang}. NEVER output gibberish, foreign scripts (CJK/Cyrillic), diacritics (write "Swagat", NOT "Swāgat"), or literal "\\n" text.`,
+    `- Use single asterisks *bold* for store/item names and *₹prices* (NEVER **bold**), clean "• " bullets, real line breaks, and 2-4 tasteful emojis max.`,
+    `- Set "quote_reply": true ONLY when directly answering a specific question, price check, or complaint.`,
+    `- If [CUSTOMER_STATE] shows FirstMessage=true, include a brief polite note asking them to share their full request in one message.`,
+    ``,
+    `STRICT JSON OUTPUT FORMAT (raw JSON only, no markdown fences):`,
+    `{"ai_reply_text":"Your warm WhatsApp reply here","quote_reply":false,"actions":[]}`,
+    ``,
+    `AVAILABLE ACTIONS (include only when needed):`,
+    `- search_catalog: {"queries":["keyword1"],"categories":["CategoryName"]}`,
+    `- send_catalog_images: {"category":"item|category|all"}`,
+    `- update_cart: {"cart_items":[{"id":"P1","variant":"","qty":1}]}`,
+    `- extract_profile: {"profile":{"name":"","address":"","contact":""}}`,
+    `- submit_order: {"payment_mode":"COD"|"ONLINE"}`,
+    `- generate_store_link: {} | clear_cart: {} | cancel_order: {} | escalate_to_human: {}`,
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+
+  const hash = sha256ShortTS(prompt);
+  const estTokens = Math.ceil(prompt.length / 3.6);
+  staticStorePromptCacheTS = { fp, prompt, hash, estTokens };
+  return { prompt, hash, estTokens };
 }
 
 function resolveActionAliases(actions: Array<{ hand: string; payload?: any }>, aliases: ProductAliasMap) {
@@ -3470,55 +3602,66 @@ async function callGroqPool(
   groqKeys: string[],
   systemPrompt: string,
   history: Array<{ role: string; content: string }>,
-  temperature: number
+  temperature: number,
+  jsonMode = true
 ): Promise<{ text: string; keyIdx: number; model: string } | null> {
+  if (groqKeys.length === 0) return null;
   const now = Date.now();
-  const matrix: Array<{ keyIdx: number; apiKey: string; kHash: string; model: string }> = [];
-  for (const model of GROQ_ALLOWED_MODELS) {
+  const safeTemp = clampSalesTemperatureTS(temperature);
+  const prefixHash = sha256ShortTS(systemPrompt);
+  const prefixTok = Math.ceil(systemPrompt.length / 3.6);
+
+  type GroqSlot = { priority: number; keyIdx: number; apiKey: string; kHash: string; model: string; tokensDay: number; tpmUntil: number };
+  const ready: GroqSlot[] = [];
+  const tpmDelayed: GroqSlot[] = [];
+
+  // Strict Priority Sticky Routing: Tier 0 (openai/gpt-oss-120b) -> Tier 1 (openai/gpt-oss-20b)
+  for (let prio = 0; prio < GROQ_ALLOWED_MODELS.length; prio++) {
+    const model = GROQ_ALLOWED_MODELS[prio];
+    const sticky = groqStickyKeyByModel.get(model) || '';
+    const tierReady: GroqSlot[] = [];
     for (let kIdx = 0; kIdx < groqKeys.length; kIdx++) {
-      matrix.push({ keyIdx: kIdx, apiKey: groqKeys[kIdx], kHash: shortKeyHash(groqKeys[kIdx]), model });
+      const apiKey = groqKeys[kIdx];
+      const kHash = shortKeyHash(apiKey);
+      const st = getGroqSlot(kHash, model, now);
+      if (now < st.authDisabledUntil || now < st.tpdCooldownUntil) continue;
+      const slot: GroqSlot = { priority: prio, keyIdx: kIdx, apiKey, kHash, model, tokensDay: st.tokensUsedToday, tpmUntil: st.tpmCooldownUntil };
+      if (now < st.tpmCooldownUntil) tpmDelayed.push(slot);
+      else tierReady.push(slot);
     }
-  }
-  if (matrix.length === 0) return null;
-
-  const start = groqPoolCursor % matrix.length;
-  groqPoolCursor++;
-  const rotated = [...matrix.slice(start), ...matrix.slice(0, start)];
-
-  const ready: Array<(typeof matrix)[number] & { tokensDay: number }> = [];
-  const tpmDelayed: Array<(typeof matrix)[number] & { tpmUntil: number }> = [];
-
-  for (const slot of rotated) {
-    const st = getGroqSlot(slot.kHash, slot.model, now);
-    if (now < st.authDisabledUntil || now < st.tpdCooldownUntil) continue;
-    if (now < st.tpmCooldownUntil) tpmDelayed.push({ ...slot, tpmUntil: st.tpmCooldownUntil });
-    else ready.push({ ...slot, tokensDay: st.tokensUsedToday });
+    tierReady.sort((a, b) => {
+      const aSticky = sticky && a.kHash === sticky ? 1 : 0;
+      const bSticky = sticky && b.kHash === sticky ? 1 : 0;
+      if (aSticky !== bSticky) return bSticky - aSticky;
+      return a.tokensDay - b.tokensDay;
+    });
+    ready.push(...tierReady);
   }
 
-  ready.sort((a, b) => Math.floor(a.tokensDay / 5000) - Math.floor(b.tokensDay / 5000));
-  tpmDelayed.sort((a, b) => a.tpmUntil - b.tpmUntil);
+  tpmDelayed.sort((a, b) => (a.tpmUntil !== b.tpmUntil ? a.tpmUntil - b.tpmUntil : a.priority - b.priority));
 
   const messages = [{ role: 'system', content: systemPrompt }, ...history];
 
-  const attemptSlot = async (slot: (typeof matrix)[number]) => {
+  const attemptSlot = async (slot: GroqSlot) => {
     const execReq = async (minimal: boolean) => {
       const payload: Record<string, any> = {
         model: slot.model,
-        temperature,
-        max_completion_tokens: 600,
+        temperature: safeTemp,
+        top_p: 0.85,
+        max_completion_tokens: jsonMode ? 900 : 600,
         messages,
       };
       if (!minimal) {
-        payload.response_format = { type: 'json_object' };
-        if (slot.model.startsWith('openai/gpt-oss')) {
-          payload.reasoning_effort = 'low';
+        if (jsonMode) {
+          payload.response_format = { type: 'json_object' };
         }
+        payload.reasoning_effort = 'low';
       }
       return fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${slot.apiKey}` },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(18000),
+        signal: AbortSignal.timeout(22000),
       });
     };
 
@@ -3533,35 +3676,52 @@ async function callGroqPool(
         const json: any = JSON.parse(bodyText);
         const content = stripThinkBlocks(String(json?.choices?.[0]?.message?.content || ''));
         if (content) {
+          const qual = validateRawOutputTS(content, jsonMode);
+          if (!qual.ok) {
+            promptCacheTelemetry.qualityGuardRejects += 1;
+            st.tpmCooldownUntil = Date.now() + 120_000;
+            if (groqStickyKeyByModel.get(slot.model) === slot.kHash) groqStickyKeyByModel.delete(slot.model);
+            console.warn(`🛡️ [QualityGuard] Rejected Groq ${slot.model} (${qual.reason}) -> switching model`);
+            return null;
+          }
+          const promptTok = Number(json?.usage?.prompt_tokens || 0);
+          const cachedTok = Number(json?.usage?.prompt_tokens_details?.cached_tokens || 0);
+          recordPromptCacheUsageTS(promptTok, cachedTok, prefixHash, prefixTok);
           st.tokensUsedToday += Number(json?.usage?.total_tokens || 0);
           st.requestsToday += 1;
           st.tpmCooldownUntil = 0;
+          groqStickyKeyByModel.set(slot.model, slot.kHash);
           const remTok = Number(r.headers.get('x-ratelimit-remaining-tokens') || '-1');
-          if (!Number.isNaN(remTok) && remTok >= 0 && remTok < 800) {
+          if (!Number.isNaN(remTok) && remTok >= 0 && remTok < 1000) {
             st.tpmCooldownUntil = Date.now() + Math.min(parseGroqDurationMs(r.headers.get('x-ratelimit-reset-tokens')) || 15_000, 75_000);
+            if (groqStickyKeyByModel.get(slot.model) === slot.kHash) groqStickyKeyByModel.delete(slot.model);
           }
           return { text: content, keyIdx: slot.keyIdx, model: slot.model };
         }
       } else if (r.status === 429) {
         const { isTPD, cooldownMs } = classifyGroq429(r.headers, bodyText);
+        if (groqStickyKeyByModel.get(slot.model) === slot.kHash) groqStickyKeyByModel.delete(slot.model);
         if (isTPD) {
           const utcMidnight = new Date();
           utcMidnight.setUTCHours(24, 1, 0, 0);
           st.tpdCooldownUntil = Math.min(utcMidnight.getTime(), Date.now() + cooldownMs);
-          console.warn(`🚫 [Groq TPD Exhausted] Key #${slot.keyIdx + 1} | model=${slot.model} -> rotating`);
+          console.warn(`🚫 [Groq TPD Exhausted] Key #${slot.keyIdx + 1} | model=${slot.model} -> switching`);
         } else {
           st.tpmCooldownUntil = Date.now() + cooldownMs;
-          console.warn(`⚡ [Groq TPM Limit] Key #${slot.keyIdx + 1} | model=${slot.model} -> switching model/key`);
+          console.warn(`⚡ [Groq TPM Limit] Key #${slot.keyIdx + 1} | model=${slot.model} -> switching`);
         }
       } else if (r.status === 401 || r.status === 403) {
         for (const m of GROQ_ALLOWED_MODELS) {
           getGroqSlot(slot.kHash, m, Date.now()).authDisabledUntil = Date.now() + 30 * 60_000;
+          if (groqStickyKeyByModel.get(m) === slot.kHash) groqStickyKeyByModel.delete(m);
         }
       } else {
         st.tpmCooldownUntil = Date.now() + 45_000;
+        if (groqStickyKeyByModel.get(slot.model) === slot.kHash) groqStickyKeyByModel.delete(slot.model);
       }
     } catch {
       getGroqSlot(slot.kHash, slot.model, Date.now()).tpmCooldownUntil = Date.now() + 45_000;
+      if (groqStickyKeyByModel.get(slot.model) === slot.kHash) groqStickyKeyByModel.delete(slot.model);
     }
     return null;
   };
@@ -3585,7 +3745,8 @@ async function callGroqPool(
 function buildGeminiSDKContents(
   systemPrompt: string,
   history: Array<{ role: string; content: string }>,
-  foldSystemIntoUser: boolean
+  foldSystemIntoUser: boolean,
+  addGemmaJSONAnchor = false
 ): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
   const merged: Array<{ role: 'user' | 'model'; text: string }> = [];
   for (const m of history) {
@@ -3608,6 +3769,9 @@ function buildGeminiSDKContents(
     } else {
       merged.unshift({ role: 'user', text: `${prefix}Please follow the system instructions.` });
     }
+  }
+  if (addGemmaJSONAnchor && merged.length > 0 && merged[merged.length - 1].role === 'user') {
+    merged[merged.length - 1].text += '\n\n[FORMAT]: Respond ONLY with valid raw JSON (no markdown fences): {"ai_reply_text":"...","quote_reply":false,"actions":[]}';
   }
   return merged.map((item) => ({ role: item.role, parts: [{ text: item.text }] }));
 }
@@ -3637,20 +3801,21 @@ function classifyGeminiError(err: any): { status: number; isDaily: boolean; cool
   return { status: status || 500, isDaily: false, cooldownMs: 45_000 };
 }
 
-// Strict Priority Gemini Pool via @google/genai SDK:
+// Strict Priority Sticky Gemini Pool via @google/genai SDK:
 // 1st: gemini-3.5-flash-lite -> 2nd: gemini-3.1-flash-lite -> 3rd: gemma-4-26b-a4b-it -> 4th: gemma-4-31b-it
-// Spreads requests across all active Gemini keys within each priority tier and spills over automatically on RPM/RPD limits.
+// Pins the active sticky key per tier so Gemini Explicit & Implicit Prefix Cache stays hot!
 async function callGeminiPool(
   geminiKeys: string[],
   systemPrompt: string,
   history: Array<{ role: string; content: string }>,
-  temperature: number
+  temperature: number,
+  jsonMode = true
 ): Promise<{ text: string; keyIdx: number; model: string } | null> {
   if (geminiKeys.length === 0) return null;
   const now = Date.now();
-  const keyCount = geminiKeys.length;
-  const keyStart = geminiKeyCursor % keyCount;
-  geminiKeyCursor++;
+  const safeTemp = clampSalesTemperatureTS(temperature);
+  const prefixHash = sha256ShortTS(systemPrompt);
+  const prefixTok = Math.ceil(systemPrompt.length / 3.6);
 
   type Candidate = { priority: number; keyIdx: number; apiKey: string; kHash: string; model: string; requestsDay: number; rpmUntil: number };
   const ready: Candidate[] = [];
@@ -3658,9 +3823,9 @@ async function callGeminiPool(
 
   for (let prio = 0; prio < GEMINI_PRIORITY_MODELS.length; prio++) {
     const model = GEMINI_PRIORITY_MODELS[prio];
+    const sticky = geminiStickyKeyByModel.get(model) || '';
     const tierReady: Candidate[] = [];
-    for (let offset = 0; offset < keyCount; offset++) {
-      const keyIdx = (keyStart + offset) % keyCount;
+    for (let keyIdx = 0; keyIdx < geminiKeys.length; keyIdx++) {
       const apiKey = geminiKeys[keyIdx];
       const kHash = shortKeyHash(apiKey);
       const st = getGeminiSlot(kHash, model, now);
@@ -3669,7 +3834,12 @@ async function callGeminiPool(
       if (now < st.rpmCooldownUntil) rpmDelayed.push(slot);
       else tierReady.push(slot);
     }
-    tierReady.sort((a, b) => Math.floor(a.requestsDay / 5) - Math.floor(b.requestsDay / 5));
+    tierReady.sort((a, b) => {
+      const aSticky = sticky && a.kHash === sticky ? 1 : 0;
+      const bSticky = sticky && b.kHash === sticky ? 1 : 0;
+      if (aSticky !== bSticky) return bSticky - aSticky;
+      return a.requestsDay - b.requestsDay;
+    });
     ready.push(...tierReady);
   }
 
@@ -3677,21 +3847,64 @@ async function callGeminiPool(
 
   const attemptSlot = async (slot: Candidate) => {
     const isGemma = slot.model.startsWith('gemma-');
+    const modelTemp = isGemma ? Math.min(safeTemp, 0.25) : safeTemp;
     const ai = new GoogleGenAI({
       apiKey: slot.apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
 
-    const execCall = async (compatMode: boolean) => {
-      const foldSystem = isGemma || compatMode;
-      const contents = buildGeminiSDKContents(systemPrompt, history, foldSystem);
+    // Optional explicit Gemini Context Cache when static prefix >= 3800 chars on non-Gemma models
+    let cachedContentName = '';
+    const cacheKey = `${slot.kHash}|${slot.model}|${prefixHash}`;
+    const disableKey = `${slot.kHash}|${slot.model}`;
+    if (!isGemma && systemPrompt.length >= 3800) {
+      const existing = geminiExplicitCacheMap.get(cacheKey);
+      if (existing && existing.expiresAt - Date.now() > 180_000) {
+        cachedContentName = existing.name;
+        promptCacheTelemetry.explicitGeminiHits += 1;
+      } else if (Date.now() >= (geminiExplicitDisabledMap.get(disableKey) || 0)) {
+        try {
+          const created = await ai.caches.create({
+            model: slot.model,
+            config: {
+              systemInstruction: systemPrompt,
+              ttl: '2700s',
+            },
+          });
+          if (created?.name) {
+            cachedContentName = created.name;
+            geminiExplicitCacheMap.set(cacheKey, {
+              name: created.name,
+              expiresAt: Date.now() + 42 * 60_000,
+            });
+          }
+        } catch (cacheErr: any) {
+          const cStatus = Number(cacheErr?.status || cacheErr?.statusCode || 0);
+          if (cStatus === 400 || cStatus === 403 || cStatus === 404) {
+            geminiExplicitDisabledMap.set(disableKey, Date.now() + 6 * 3_600_000);
+          }
+        }
+      }
+    }
+
+    const execCall = async (compatMode: boolean, useCacheName: string, useMinimalThinking: boolean) => {
+      const foldSystem = useCacheName ? false : isGemma || compatMode;
+      const contents = buildGeminiSDKContents(systemPrompt, history, foldSystem, isGemma && jsonMode);
       const config: Record<string, any> = {
-        temperature,
-        maxOutputTokens: 600,
+        temperature: modelTemp,
+        topP: 0.85,
+        maxOutputTokens: jsonMode ? (isGemma ? 700 : 820) : 520,
       };
-      if (!foldSystem) {
+      if (useCacheName) {
+        config.cachedContent = useCacheName;
+      } else if (!foldSystem) {
         config.systemInstruction = systemPrompt;
+      }
+      if (jsonMode && !isGemma && !compatMode) {
         config.responseMimeType = 'application/json';
+      }
+      if (!isGemma && !compatMode && useMinimalThinking) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
       }
       return ai.models.generateContent({
         model: slot.model,
@@ -3703,26 +3916,58 @@ async function callGeminiPool(
     try {
       let response;
       try {
-        response = await execCall(false);
+        response = await execCall(false, cachedContentName, !isGemma);
       } catch (firstErr: any) {
         const errStatus = Number(firstErr?.status || firstErr?.statusCode || 0);
-        if (!isGemma && errStatus === 400) {
-          response = await execCall(true);
+        if (cachedContentName && (errStatus === 400 || errStatus === 404)) {
+          geminiExplicitCacheMap.delete(cacheKey);
+          try {
+            response = await execCall(false, '', !isGemma);
+          } catch (secondErr: any) {
+            if (!isGemma && Number(secondErr?.status || secondErr?.statusCode || 0) === 400) {
+              response = await execCall(false, '', false);
+            } else {
+              throw secondErr;
+            }
+          }
+        } else if (!isGemma && errStatus === 400) {
+          try {
+            response = await execCall(false, '', false);
+          } catch (thirdErr: any) {
+            if (Number(thirdErr?.status || thirdErr?.statusCode || 0) === 400) {
+              response = await execCall(true, '', false);
+            } else {
+              throw thirdErr;
+            }
+          }
         } else {
           throw firstErr;
         }
       }
       const content = stripThinkBlocks(String(response?.text || '').trim());
       if (content) {
+        const qual = validateRawOutputTS(content, jsonMode);
         const st = getGeminiSlot(slot.kHash, slot.model, Date.now());
+        if (!qual.ok) {
+          promptCacheTelemetry.qualityGuardRejects += 1;
+          st.rpmCooldownUntil = Date.now() + 120_000;
+          if (geminiStickyKeyByModel.get(slot.model) === slot.kHash) geminiStickyKeyByModel.delete(slot.model);
+          console.warn(`🛡️ [QualityGuard] Rejected Gemini ${slot.model} (${qual.reason}) -> switching model`);
+          return null;
+        }
+        const promptTok = Number(response?.usageMetadata?.promptTokenCount || 0);
+        const cachedTok = Number(response?.usageMetadata?.cachedContentTokenCount || 0);
+        recordPromptCacheUsageTS(promptTok, cachedTok, prefixHash, prefixTok);
         st.tokensUsedToday += Number(response?.usageMetadata?.totalTokenCount || 0);
         st.requestsToday += 1;
         st.rpmCooldownUntil = 0;
+        geminiStickyKeyByModel.set(slot.model, slot.kHash);
         return { text: content, keyIdx: slot.keyIdx, model: slot.model };
       }
     } catch (err: any) {
       const st = getGeminiSlot(slot.kHash, slot.model, Date.now());
       const info = classifyGeminiError(err);
+      if (geminiStickyKeyByModel.get(slot.model) === slot.kHash) geminiStickyKeyByModel.delete(slot.model);
       if (info.status === 429) {
         if (info.isDaily) {
           const utcMidnight = new Date();
@@ -3739,6 +3984,7 @@ async function callGeminiPool(
       } else if (info.status === 401 || info.status === 403) {
         for (const m of GEMINI_PRIORITY_MODELS) {
           getGeminiSlot(slot.kHash, m, Date.now()).authDisabledUntil = Date.now() + info.cooldownMs;
+          if (geminiStickyKeyByModel.get(m) === slot.kHash) geminiStickyKeyByModel.delete(m);
         }
       } else {
         st.rpmCooldownUntil = Date.now() + info.cooldownMs;
@@ -3902,110 +4148,74 @@ async function runOctopusAI(
   const currentCart = ramStore.activeCarts.get(cleanPhone) || [];
   const cust = ramStore.customers.get(cleanPhone);
 
-  // 3. Micro-Capsule Adaptive Context Engine (MCACE v3) + Multi-Key Model Pools
+  // 3. Static Prefix Token Cache + Professional Marketing & Sales Agent (v4)
   if (candidateKeys.length > 0) {
     const allChat = ramStore.chats.get(cleanPhone) || [];
     const hasCart = currentCart.length > 0;
     const currentState = hasCart ? 'CART_ACTIVE' : 'BROWSING';
-    const hasProdMatch = hasDirectProductMatch(inStockProducts, query);
-    const capsule = classifyTurnCapsule(query, currentState, hasCart, hasProdMatch);
-    const maxHist =
-      capsule === 'GREETING' ? 1 : capsule === 'CHITCHAT_INFO' ? 2 : capsule === 'PAYMENT_PENDING' ? 3 : capsule === 'CHECKOUT' ? 4 : hasCart ? MAX_LLM_HISTORY_MESSAGES : 4;
-
-    const rawHistory = allChat.slice(-(Math.max(1, maxHist) - 1));
-    const llmHistory: Array<{ role: string; content: string }> =
-      maxHist === 1
-        ? []
-        : rawHistory.map((m) => {
-            const role = m.role === 'assistant' || m.direction.startsWith('outgoing') ? 'assistant' : 'user';
-            const content = role === 'assistant' ? compactStr(stripDecorForPastTurn(m.text), 90) : compactStr(m.text, 120);
-            return { role, content };
-          });
-    if (llmHistory.length === 0 || llmHistory[llmHistory.length - 1].content !== compactStr(query, 500)) {
-      llmHistory.push({ role: 'user', content: compactStr(query, 500) });
-    }
-    const finalHistory = llmHistory.slice(-maxHist);
-
-    const aliases = new ProductAliasMap();
     const isFirstTurn = allChat.length <= 1;
-    const firstTip = isFirstTurn ? '\nFirst chat: warmly ask them to type their full request in one message.' : '';
-    const vendorNote = ramStore.ai.system_prompt ? `\nNOTE: ${compactStr(ramStore.ai.system_prompt, 180)}` : '';
-    const bName = ramStore.vendor.business_name || 'Vendor Store';
-    const bType = ramStore.vendor.business_type || 'Retail Store';
-    const lang = ramStore.vendor.language || 'Hinglish';
-    const payMode = ramStore.vendor.allow_cod ? 'COD+ONLINE' : 'ONLINE_ONLY';
-    const storeLine = `Hrs:${ramStore.vendor.operating_hours}|ETA:${ramStore.vendor.estimated_delivery_time}|Min₹${formatRupeeCompact(ramStore.vendor.min_order_amount)}|Pay:${payMode}`;
 
+    const { prompt: staticSystemPrompt, hash: prefixHash, estTokens: prefixTok } = buildStaticStoreSalesSystemPromptTS(inStockProducts);
+    const aliases = new ProductAliasMap();
+    const cartProductIDs = new Set(currentCart.map((c) => c.product_id));
     const cartTotal = currentCart.reduce((sum, it) => sum + it.line_total, 0);
     const cartLine = hasCart
-      ? `CART(₹${formatRupeeCompact(cartTotal)}): ${currentCart
-          .map((c) => `${aliases.register(c.product_id)} ${c.product_name}${c.selected_variant ? `[${c.selected_variant}]` : ''} x${c.qty}=₹${formatRupeeCompact(c.line_total)}`)
+      ? `Cart (Subtotal ₹${formatRupeeCompact(cartTotal)}): ${currentCart
+          .map((c) => `${aliases.register(c.product_id)} ${c.product_name}${c.selected_variant ? ` [${c.selected_variant}]` : ''} x${c.qty} = ₹${formatRupeeCompact(c.line_total)}`)
           .join('; ')}`
-      : 'CART:empty';
+      : 'Cart: Empty';
+
     const profParts: string[] = [];
     if (cust?.full_name) profParts.push(`Name=${cust.full_name}`);
-    if (cust?.delivery_address) profParts.push(`Addr=${compactStr(cust.delivery_address, 110)}`);
-    if (cust?.contact_phone) profParts.push(`Ph=${cust.contact_phone}`);
-    const custLine = profParts.length > 0 ? `\nCUST:${profParts.join('|')}` : '';
+    if (cust?.delivery_address) profParts.push(`Address=${compactStr(cust.delivery_address, 140)}`);
+    if (cust?.contact_phone) profParts.push(`Phone=${cust.contact_phone}`);
+    profParts.push(`WhatsApp=${cleanPhone}`);
 
-    let basePrompt = '';
-    let invBlock = '';
+    const rawHistory = allChat.slice(-MAX_LLM_HISTORY_MESSAGES);
+    const baseHistory: Array<{ role: string; content: string }> = rawHistory.map((m, idx) => {
+      const role = m.role === 'assistant' || m.direction.startsWith('outgoing') ? 'assistant' : 'user';
+      const content = idx < rawHistory.length - 1 ? compactStr(m.text, 180) : m.text.trim();
+      return { role, content };
+    });
 
-    if (capsule === 'GREETING') {
-      const { catsLine, topSample } = buildGreetingHighlightsTS(inStockProducts);
-      basePrompt = `Warm, lively WhatsApp shopkeeper for "${bName}" (${bType}). Reply in ${lang}.
-OUTPUT RAW JSON ONLY: {"ai_reply_text":"...","quote_reply":false,"actions":[]}
-Style: natural human shopkeeper tone, *bold* store/items/*₹prices*, friendly emojis (✨🛍️🙏💛), crisp bullets. Welcome warmly, highlight categories & popular picks, and offer photos/help.${firstTip}${vendorNote}${cust?.full_name ? `\nCUST: ${cust.full_name}` : ''}${hasCart ? `\nCART: ${currentCart.length} items (₹${formatRupeeCompact(cartTotal)})` : ''}${catsLine ? `\nCATS: ${catsLine}` : ''}${topSample ? `\nTOP: ${topSample}` : ''}`;
-    } else if (capsule === 'CHITCHAT_INFO') {
-      const { catsLine } = buildGreetingHighlightsTS(inStockProducts);
-      const policies = compactStr(ramStore.vendor.store_policies || '', 140);
-      basePrompt = `Warm WhatsApp shopkeeper for "${bName}" (${bType}). Reply in ${lang}.
-OUTPUT RAW JSON ONLY: {"ai_reply_text":"...","quote_reply":false,"actions":[]}
-Style: friendly human tone, *bold* key info, natural emojis. quote_reply:true only for specific questions/complaints.
-HANDS(optional): generate_store_link:{} | escalate_to_human:{}
-Never ask UTR/screenshots; online payments verify automatically.${firstTip}${policies ? `\nPOLICY: ${policies}` : ''}${vendorNote}
-STORE: ${storeLine}${cust?.full_name ? `\nCUST: ${cust.full_name}` : ''}${catsLine ? `\nCATS: ${catsLine}` : ''}`;
-    } else if (capsule === 'CHECKOUT') {
-      basePrompt = `Warm WhatsApp shopkeeper for "${bName}". Reply in ${lang}.
-OUTPUT RAW JSON ONLY: {"ai_reply_text":"...","quote_reply":false,"actions":[]}
-Style: crisp human tone, *bold* items/*₹totals*, bullets, emojis. Quote (> ) only for total/payment box.
-HANDS(only needed):
-• extract_profile:{"profile":{"name":"","address":"","contact":""}}
-• submit_order:{"payment_mode":"COD"|"ONLINE"} (ONLY when cart+address+mode ready)
-• clear_cart:{} | cancel_order:{} | escalate_to_human:{}
-RULES: Before submit_order show *Order Summary* (items, total, address) & ask *Online* 💳 or *COD* 💵 (if allowed). Never ask UTR/screenshots.${vendorNote}
-STORE: ${storeLine}
-STATE:${currentState} | ${cartLine}${custLine}`;
+    const invBlock = buildSmartCompactInventory(inStockProducts, query, baseHistory, cartProductIDs, aliases).trim();
+    const dynamicUserTurn = [
+      `[CUSTOMER_STATE]`,
+      `Stage: ${currentState}${isFirstTurn ? ' | FirstMessage: true' : ''}`,
+      cartLine,
+      `Profile: ${profParts.join(' | ')}`,
+      invBlock ? `\n[LIVE_CATALOG_MATCHES]\n${invBlock}` : '',
+      `\n[CUSTOMER_MESSAGE]\n${query.trim()}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const finalHistory = [...baseHistory];
+    if (finalHistory.length > 0 && finalHistory[finalHistory.length - 1].role === 'user') {
+      finalHistory[finalHistory.length - 1] = { role: 'user', content: dynamicUserTurn };
     } else {
-      const cartProductIDs = new Set(currentCart.map((c) => c.product_id));
-      const checkoutHands = hasCart ? '\n• submit_order:{"payment_mode":"COD"|"ONLINE"} | clear_cart:{} | cancel_order:{}' : '';
-      const checkoutRule = hasCart ? ' Before submit_order show *Order Summary* & ask Online/COD.' : '';
-      basePrompt = `Warm, lively WhatsApp shopkeeper for "${bName}" (${bType}). Reply in ${lang}.
-OUTPUT RAW JSON ONLY: {"ai_reply_text":"...","quote_reply":false,"actions":[]}
-Style: natural human tone, *bold* items/*₹prices*/variants, emojis (✨🛍️🔥💰🙌), "• " bullets. Quote (> ) only for highlight boxes. quote_reply:true only for direct question/price/item/complaint.
-HANDS(only needed; [] for chat):
-• search_catalog:{"queries":["kw"],"categories":["Cat"]} (ONLY if user's need/item missing from INV; use CATS)
-• send_catalog_images:{"category":"item|cat|all"} (when photos asked)
-• update_cart:{"cart_items":[{"id":"P1","variant":"","qty":1}]} (use EXACT short ID P1/P2 from INV/CLEAR_MATCH; add CLEAR_MATCH immediately, ask brand/size for VARIETY_OPTIONS)
-• extract_profile:{"profile":{"name":"","address":"","contact":""}} | generate_store_link:{} | escalate_to_human:{}${checkoutHands}
-RULES: Quote/add ONLY in-stock items from INV/CLEAR_MATCH/VARIETY_OPTIONS/SEARCH_RESULTS. Never ask UTR/screenshots.${checkoutRule}${firstTip}${vendorNote}
-STORE: ${storeLine}
-STATE:${currentState} | ${cartLine}${custLine}`;
-      invBlock = buildSmartCompactInventory(inStockProducts, query, finalHistory, cartProductIDs, aliases);
+      finalHistory.push({ role: 'user', content: dynamicUserTurn });
     }
 
-    const systemPrompt = invBlock ? `${basePrompt}\n\n${invBlock}` : basePrompt;
-    const estInTok = Math.ceil((systemPrompt.length + finalHistory.reduce((s, h) => s + h.content.length + 12, 0)) / 3.6);
-    capsuleTelemetry.totalTurns += 1;
-    capsuleTelemetry.totalEstInTok += estInTok;
-    capsuleTelemetry.perCapsule[capsule] = (capsuleTelemetry.perCapsule[capsule] || 0) + 1;
-    console.log(`🧠 [Micro-Capsule] +${cleanPhone} | capsule=${capsule} | ~${estInTok} est_in_tok | hist=${finalHistory.length} | aliases=${aliases.count()}`);
+    console.log(`💾 [TokenCache SalesAgent v5] +${cleanPhone} | prefix=${prefixHash.slice(0, 8)} (~${prefixTok} static_tok) | hist=${finalHistory.length} | aliases=${aliases.count()}`);
 
-    const groqKeys = candidateKeys.filter((k) => isGroqProvider(provider, k));
-    const geminiKeys = candidateKeys.filter((k) => isGeminiProvider(provider, k));
-    const otherKeys = candidateKeys.filter((k) => !isGroqProvider(provider, k) && !isGeminiProvider(provider, k));
+    // Strict Model Lockdown: ONLY Groq (gpt-oss-120b/20b) and Gemini (3.5/3.1-flash-lite + gemma-4-26b/31b)
+    const groqKeys = candidateKeys.filter((k) => k.trim().startsWith('gsk_') || isGroqProvider(provider, k));
+    const geminiKeys = candidateKeys.filter((k) => k.trim().startsWith('AIzaSy') || isGeminiProvider(provider, k));
+
+    // Strict Audio Rule: Audio uses Groq ONLY — if no Groq API key exists, DO NOT reply to audio!
+    if (mediaType === 'audio' && groqKeys.length === 0) {
+      return {
+        ai_reply_text: '',
+        actions: [{ hand: 'audio_ignored_no_groq_key', payload: {} }],
+        engine: 'audio-groq-only-gate',
+        key_used_index: -1,
+      };
+    }
+
     const primaryKey = String(overrideApiKey || ramStore.ai.api_key || '').trim();
-    const preferGemini = provider === 'gemini' || primaryKey.startsWith('AIzaSy');
+    const preferGemini = provider === 'gemini' || primaryKey.startsWith('AIzaSy') || (geminiKeys.length > 0 && groqKeys.length === 0);
+    const safeTemp = clampSalesTemperatureTS(ramStore.ai.temperature || 0.28);
 
     const parseJsonReply = (
       rawText: string,
@@ -4023,7 +4233,7 @@ STATE:${currentState} | ${cartLine}${custLine}`;
       try {
         const parsed = JSON.parse(match[0]);
         return {
-          ai_reply_text: String(parsed.ai_reply_text || parsed.reply_to_customer || '').trim(),
+          ai_reply_text: sanitizeReplyTextTS(String(parsed.ai_reply_text || parsed.reply_to_customer || '')),
           quote_reply: Boolean(parsed.quote_reply),
           actions: Array.isArray(parsed.actions) ? parsed.actions : [],
           engine,
@@ -4034,7 +4244,10 @@ STATE:${currentState} | ${cartLine}${custLine}`;
       }
     };
 
-    const invokeLLMOnce = async (promptToSend: string): Promise<{
+    const invokeLLMOnce = async (
+      promptToSend: string,
+      histToSend: Array<{ role: string; content: string }>
+    ): Promise<{
       ai_reply_text: string;
       quote_reply: boolean;
       actions: Array<{ hand: string; payload?: any }>;
@@ -4043,7 +4256,7 @@ STATE:${currentState} | ${cartLine}${custLine}`;
     } | null> => {
       const tryGroq = async () => {
         if (groqKeys.length === 0) return null;
-        const groqRes = await callGroqPool(groqKeys, promptToSend, finalHistory, ramStore.ai.temperature || 0.72);
+        const groqRes = await callGroqPool(groqKeys, promptToSend, histToSend, safeTemp, true);
         if (groqRes?.text) {
           return parseJsonReply(groqRes.text, `groq:${groqRes.model} (key #${groqRes.keyIdx + 1}/${groqKeys.length})`, groqRes.keyIdx);
         }
@@ -4052,7 +4265,7 @@ STATE:${currentState} | ${cartLine}${custLine}`;
 
       const tryGemini = async () => {
         if (geminiKeys.length === 0) return null;
-        const gemRes = await callGeminiPool(geminiKeys, promptToSend, finalHistory, ramStore.ai.temperature || 0.72);
+        const gemRes = await callGeminiPool(geminiKeys, promptToSend, histToSend, safeTemp, true);
         if (gemRes?.text) {
           return parseJsonReply(gemRes.text, `gemini:${gemRes.model} (key #${gemRes.keyIdx + 1}/${geminiKeys.length})`, gemRes.keyIdx);
         }
@@ -4070,52 +4283,12 @@ STATE:${currentState} | ${cartLine}${custLine}`;
         const gRes = await tryGemini();
         if (gRes) return gRes;
       }
-
-      for (let idx = 0; idx < otherKeys.length; idx++) {
-        const apiKey = otherKeys[idx];
-        try {
-          const endpoint =
-            provider === 'deepseek'
-              ? 'https://api.deepseek.com/chat/completions'
-              : provider === 'openrouter' || apiKey.startsWith('sk-or-')
-                ? 'https://openrouter.ai/api/v1/chat/completions'
-                : 'https://api.openai.com/v1/chat/completions';
-          const model =
-            provider === 'deepseek'
-              ? ramStore.ai.model || 'deepseek-chat'
-              : provider === 'openrouter' || apiKey.startsWith('sk-or-')
-                ? ramStore.ai.model || 'meta-llama/llama-3.1-8b-instruct:free'
-                : ramStore.ai.model || 'gpt-4o-mini';
-          const r = await fetch(endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-            body: JSON.stringify({
-              model,
-              temperature: ramStore.ai.temperature || 0.72,
-              max_tokens: 600,
-              response_format: { type: 'json_object' },
-              messages: [{ role: 'system', content: promptToSend }, ...finalHistory],
-            }),
-            signal: AbortSignal.timeout(15000),
-          });
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const json: any = await r.json();
-          const rawText = stripThinkBlocks(json?.choices?.[0]?.message?.content || '');
-          if (rawText) {
-            const parsed = parseJsonReply(rawText, `${provider} (key #${idx + 1}/${otherKeys.length})`, idx);
-            if (parsed) return parsed;
-          }
-        } catch (err) {
-          console.warn(`⚠️ [Multi-Key AI Fallback] Key #${idx + 1}/${otherKeys.length} failed, rotating...`, err);
-        }
-      }
       return null;
     };
 
-    const firstPass = await invokeLLMOnce(systemPrompt);
+    const firstPass = await invokeLLMOnce(staticSystemPrompt, finalHistory);
     if (firstPass) {
       resolveActionAliases(firstPass.actions, aliases);
-      // Layer 4: On-Demand `search_catalog` Hand interception (STRICTLY max 1 follow-up pass!)
       const searchActions = firstPass.actions.filter((a) =>
         ['search_catalog', 'find_products', 'browse_category', 'lookup_catalog', 'search_products'].includes(
           String(a.hand || '').toLowerCase()
@@ -4133,10 +4306,16 @@ STATE:${currentState} | ${cartLine}${custLine}`;
         }
         if (queries.length > 0 || categories.length > 0) {
           const lookupBlock = executeSearchCatalogHand(inStockProducts, queries, categories, aliases);
-          // Smart Pass-2 Swap: replace Pass-1 INV cleanly with SEARCH_RESULTS
-          const secondPass = await invokeLLMOnce(
-            `${basePrompt}\n\n${lookupBlock}\n\nFINAL PASS: Answer warmly using SEARCH_RESULTS above (use exact P1/P2 IDs). Do NOT call search_catalog again.`
+          // Pass-2 reuses the EXACT SAME staticSystemPrompt so provider Token Cache hits 100%!
+          const pass2History = finalHistory.map((m, idx) =>
+            idx === finalHistory.length - 1
+              ? {
+                  role: m.role,
+                  content: `${m.content}\n\n[SEARCH_RESULTS]\n${lookupBlock}\n\n(FINAL PASS: Reply warmly using [SEARCH_RESULTS] above with exact P1/P2 IDs. Do NOT call search_catalog again.)`,
+                }
+              : m
           );
+          const secondPass = await invokeLLMOnce(staticSystemPrompt, pass2History);
           if (secondPass) {
             resolveActionAliases(secondPass.actions, aliases);
             secondPass.actions = secondPass.actions.filter(
@@ -4375,12 +4554,8 @@ app.get('/api/bot/overview', (_req: Request, res: Response) => {
       gemini_priority_models: [...GEMINI_PRIORITY_MODELS],
       groq_text_models: [...GROQ_ALLOWED_MODELS],
       groq_audio_models: [...GROQ_AUDIO_MODELS],
-      capsule_stats: {
-        architecture: 'micro_capsule_v3',
-        total_turns: capsuleTelemetry.totalTurns,
-        avg_est_in_tok: capsuleTelemetry.totalTurns > 0 ? Math.round(capsuleTelemetry.totalEstInTok / capsuleTelemetry.totalTurns) : 0,
-        capsule_dispatch: { ...capsuleTelemetry.perCapsule },
-      },
+      token_cache_stats: getPromptCacheStatsTS(),
+      capsule_stats: getPromptCacheStatsTS(),
     },
     payment: {
       enabled:
@@ -4908,54 +5083,56 @@ function buildPlanRenewalUPIString(upiVpa: string, payeeName: string, orderId: s
   return `upi://pay?pa=${vpa}&pn=${pn}&am=${amount.toFixed(2)}&cu=INR&tr=${tr}&tn=WaMart+Plan+Renewal`;
 }
 
-function buildAdminVendorSystemPromptPreview(vendor: ManagedVendor | undefined, vm: VendorManagementState): string {
+function buildAdminVendorSystemPromptPreview(vm: VendorManagementState): string {
   const lines: string[] = [];
+  lines.push(
+    'ROLE & IDENTITY:',
+    'You are the official WaMart Digital Mall & Vendor Growth Manager on WhatsApp.',
+    'You manage registered shopkeepers/vendors on WaMart: onboarding, store activation, WhatsApp bot health, UPI payment setup, subscription plans, renewals/upgrades, and WaMart Digital Mall approval & growth guidance.',
+    '',
+    'ABSOLUTE BOUNDARIES:',
+    '- NEVER act as a retail/grocery shop, NEVER sell consumer products, NEVER discuss shopping carts or customer checkout.',
+    '- NEVER fabricate subscription prices, validity days, store URLs, or vendor status — rely strictly on [VENDOR_LIVE_CONTEXT] in the user turn and the subscription plans below.',
+    '',
+    'VENDOR MANAGEMENT & GROWTH WORKFLOW:',
+    '1. WARM BUSINESS GREETING: Address shopkeepers respectfully ("Namaste Ji", "Welcome to WaMart Partner Desk"). Keep a confident, supportive, business-partner tone.',
+    '2. DIAGNOSTIC ACCOUNT CHECK: Always inspect [VENDOR_LIVE_CONTEXT] before replying. Proactively highlight actionable items:',
+    '   - If plan is expired or expiring within 7 days: remind gently and invite them to type `renew` for an instant UPI QR banner.',
+    '   - If Bot is Disconnected: explain they can reconnect WhatsApp from their WaMart dashboard or ask for step-by-step help.',
+    '   - If UPI is Not Configured: advise adding their merchant UPI ID so customers can pay seamlessly.',
+    '3. RENEWAL & UPGRADE CONSULTATION: Recommend the right plan clearly with exact monthly/yearly pricing and benefits. Never be pushy — show ROI (automated WhatsApp orders + Digital Mall visibility).',
+    '4. DIGITAL MALL ONBOARDING: Explain eligibility (active plan + connected bot + configured UPI + live products) clearly and motivate them to go live.',
+    '5. LANGUAGE & WHATSAPP FORMATTING:',
+    '   - Match the vendor\'s language naturally (clean everyday Hinglish, Hindi, or English).',
+    '   - NEVER invent gibberish words, foreign scripts, or literal `\\n` characters. Use real line breaks and clean WhatsApp *bold* formatting.',
+    '   - Keep replies crisp, structured, and easy to read on mobile (3-6 lines unless listing plans).'
+  );
+
   const custom = (ramStore.ai.system_prompt || '').trim();
   if (custom) {
-    lines.push(custom);
-  } else {
-    lines.push(
-      'You are WaMart Vendor Support Manager — the official WhatsApp support assistant for registered WaMart store owners/vendors.',
-      'Help vendors with subscription plans, renewals, WhatsApp bot setup, UPI payments, WaMart Digital Mall listing, and store configuration.',
-      'NEVER act as a grocery store, NEVER take shopping orders, NEVER discuss shopping carts or customer checkout.',
-      'Keep replies concise, friendly, accurate, and formatted cleanly for WhatsApp.'
-    );
+    lines.push('', 'ADMIN CUSTOM INSTRUCTIONS:', custom);
   }
   const policies = (ramStore.ai.store_policies || ramStore.vendor.store_policies || '').trim();
   if (policies) {
     lines.push('', 'PLATFORM POLICIES:', policies);
   }
-  if (vm.settings.support_escalation_phone) {
-    lines.push('', `Support Escalation Phone: ${vm.settings.support_escalation_phone}`);
-  }
-  if (vendor) {
-    lines.push(
-      '',
-      'MATCHED VENDOR LIVE CONTEXT:',
-      `- Store Name: ${vendor.store_name || vendor.username}`,
-      `- Username: ${vendor.username}`,
-      `- Owner Phone: ${vendor.owner_phone}`,
-      `- Active Plan: ${vendor.plan_name || 'N/A'} (ID: ${vendor.plan_id || 'N/A'})`,
-      `- Valid Until: ${vendor.plan_valid_until || 'N/A'}`,
-      `- Days Remaining: ${vendor.days_remaining}`,
-      `- Expired: ${vendor.is_plan_expired ? 'Yes' : 'No'}`,
-      `- Bot Connected: ${vendor.bot_connected ? 'Yes' : 'No'}`,
-      `- UPI ID: ${vendor.upi_id || 'Not Configured'}`,
-      `- Store URL: ${vendor.store_url || 'N/A'}`
-    );
-  } else {
-    lines.push('', 'SENDER STATUS: Phone not matched in managed_vendors yet.');
-  }
   if (vm.subscription_plans.length > 0) {
-    lines.push('', 'AVAILABLE WAMART SUBSCRIPTION PLANS:');
-    for (const p of vm.subscription_plans) {
+    lines.push('', 'ACTIVE WAMART SUBSCRIPTION PLANS:');
+    const sortedPlans = [...vm.subscription_plans].sort((a, b) => (a.monthly_price - b.monthly_price) || a.name.localeCompare(b.name));
+    for (const p of sortedPlans) {
       lines.push(
-        `- ${p.name} (id=${p.id}): Monthly ₹${p.monthly_price.toFixed(0)}, Yearly ₹${p.yearly_price.toFixed(0)}, Validity ${p.validity_days || 30} days`
+        `- ${p.name} (id=${p.id}): Monthly ₹${p.monthly_price.toFixed(0)} | Yearly ₹${p.yearly_price.toFixed(0)} | Validity ${p.validity_days || 30} days${p.description ? ` — ${p.description.trim()}` : ''}`
       );
     }
   }
+  if (vm.settings.whatsapp_plan_renewal_qr && (vm.owner_payment_gateway.upi_vpa || '').trim()) {
+    lines.push('', 'INSTANT RENEWAL: WhatsApp UPI QR renewal is ENABLED. Tell vendors to type `renew` or `upgrade` anytime for an instant payment QR.');
+  }
   if (vm.settings.vendor_self_service_commands) {
-    lines.push('', 'Quick self-service commands available: my plan, renew, store status, mall status, help.');
+    lines.push('SELF-SERVICE COMMANDS: Vendors can type `my plan`, `renew`, `store status`, `mall status`, or `help` for instant automated info.');
+  }
+  if (vm.settings.support_escalation_phone) {
+    lines.push(`SUPPORT ESCALATION PHONE: ${vm.settings.support_escalation_phone}`);
   }
   return lines.join('\n');
 }
@@ -5168,41 +5345,51 @@ async function processAdminVendorTextPreview(
     }
   }
 
-  // Natural-language LLM path with strictly last 10 RAM messages
-  const sysPrompt = buildAdminVendorSystemPromptPreview(vendor, vm);
+  // Natural-language LLM path (100% static cacheable prefix + dynamic vendor live context in user turn)
+  const staticSysPrompt = buildAdminVendorSystemPromptPreview(vm);
+  const vendorCtxLine = vendor
+    ? `[VENDOR_LIVE_CONTEXT]\nStore: ${vendor.store_name || vendor.username} (@${vendor.username}) | Plan: ${vendor.plan_name || 'N/A'} (ID: ${vendor.plan_id || 'N/A'}) | ValidUntil: ${vendor.plan_valid_until || 'N/A'} | DaysRemaining: ${vendor.days_remaining} | Status: ${vendor.is_plan_expired ? 'Expired' : 'Active'} | Bot: ${vendor.bot_connected ? 'Connected' : 'Disconnected'} | UPI: ${vendor.upi_id || 'Not Configured'}${vendor.store_url ? ` | StoreURL: ${vendor.store_url}` : ''}\n\n[VENDOR_MESSAGE]\n${query.trim()}`
+    : `[VENDOR_LIVE_CONTEXT]\nSender phone not matched in managed_vendors yet.\n\n[VENDOR_MESSAGE]\n${query.trim()}`;
+
   const rawHistory = (ramStore.chats.get(phone) || []).slice(-10);
   const history = rawHistory.map((m) => ({
     role: m.role === 'assistant' ? 'assistant' : 'user',
     content: m.text,
   }));
+  if (history.length > 0 && history[history.length - 1].role === 'user') {
+    history[history.length - 1] = { role: 'user', content: vendorCtxLine };
+  } else {
+    history.push({ role: 'user', content: vendorCtxLine });
+  }
 
   const keys = overrideApiKey ? [String(overrideApiKey).trim(), ...allAIKeys()] : allAIKeys();
   const groqKeys = keys.filter((k) => k.startsWith('gsk_'));
   const geminiKeys = keys.filter((k) => k.startsWith('AIza'));
   const provider = String(overrideProvider || ramStore.ai.provider || '').toLowerCase();
   const preferGemini = provider.includes('gemini') || provider.includes('google') || (geminiKeys.length > 0 && groqKeys.length === 0);
+  const safeTemp = clampSalesTemperatureTS(ramStore.ai.temperature || 0.35);
 
   if (preferGemini && geminiKeys.length > 0) {
-    const gemRes = await callGeminiPool(geminiKeys, sysPrompt, history, ramStore.ai.temperature || 0.7);
+    const gemRes = await callGeminiPool(geminiKeys, staticSysPrompt, history, safeTemp, false);
     if (gemRes?.text) {
-      return { reply: gemRes.text.trim(), engine: `admin-ai:gemini:${gemRes.model}`, keyIdx: gemRes.keyIdx };
+      return { reply: sanitizeReplyTextTS(gemRes.text), engine: `admin-ai:gemini:${gemRes.model}`, keyIdx: gemRes.keyIdx };
     }
   }
   if (groqKeys.length > 0) {
-    const groqRes = await callGroqPool(groqKeys, sysPrompt, history, ramStore.ai.temperature || 0.7);
+    const groqRes = await callGroqPool(groqKeys, staticSysPrompt, history, safeTemp, false);
     if (groqRes?.text) {
-      return { reply: groqRes.text.trim(), engine: `admin-ai:groq:${groqRes.model}`, keyIdx: groqRes.keyIdx };
+      return { reply: sanitizeReplyTextTS(groqRes.text), engine: `admin-ai:groq:${groqRes.model}`, keyIdx: groqRes.keyIdx };
     }
   }
   if (!preferGemini && geminiKeys.length > 0) {
-    const gemRes = await callGeminiPool(geminiKeys, sysPrompt, history, ramStore.ai.temperature || 0.7);
+    const gemRes = await callGeminiPool(geminiKeys, staticSysPrompt, history, safeTemp, false);
     if (gemRes?.text) {
-      return { reply: gemRes.text.trim(), engine: `admin-ai:gemini:${gemRes.model}`, keyIdx: gemRes.keyIdx };
+      return { reply: sanitizeReplyTextTS(gemRes.text), engine: `admin-ai:gemini:${gemRes.model}`, keyIdx: gemRes.keyIdx };
     }
   }
 
   return {
-    reply: `👋 Hi! I'm the WaMart Vendor Support Manager. Reply *help* to view quick self-service commands (my plan, renew, store status, mall status).`,
+    reply: `👋 Namaste ji! Main WaMart Vendor Growth & Mall Manager hoon. Quick options ke liye *help* likhein (*my plan*, *renew*, *store status*, *mall status*).`,
     engine: 'admin-vendor-fallback',
     keyIdx: -1,
   };

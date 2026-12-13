@@ -123,7 +123,8 @@ func BotOverviewHandler(w http.ResponseWriter, r *http.Request) {
 			"gemini_priority_models": geminiPriority,
 			"groq_text_models":       groqText,
 			"groq_audio_models":      groqAudio,
-			"capsule_stats":          whatsapp.GetCapsuleTelemetryStats(),
+			"token_cache_stats":      whatsapp.GetPromptCacheStats(),
+			"capsule_stats":          whatsapp.GetPromptCacheStats(),
 		},
 		"payment": map[string]interface{}{
 			"enabled":                  pay.Enabled || pay.PaytmMID != "" || pay.MerchantVPA != "" || pay.UPIID != "" || pay.Gateway != "",

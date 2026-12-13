@@ -80,7 +80,7 @@ export function getAIConfigHTML() {
                             </div>
                             <div>
                                 <label class="block text-xs text-slate-400 font-bold uppercase mb-1.5">Model Name</label>
-                                <input type="text" id="ai-model" placeholder="llama-3.3-70b-versatile" class="w-full min-h-11 bg-slate-950 border border-slate-800 focus:border-purple-500 p-3 rounded-xl text-white text-sm font-mono outline-none">
+                                <input type="text" id="ai-model" placeholder="openai/gpt-oss-120b" class="w-full min-h-11 bg-slate-950 border border-slate-800 focus:border-purple-500 p-3 rounded-xl text-white text-sm font-mono outline-none">
                             </div>
                         </div>
 
@@ -236,7 +236,7 @@ export function initAIConfig() {
                 else if (prov.toLowerCase() === 'gemini') provSelect.value = 'Gemini';
                 else provSelect.value = 'Groq';
 
-                document.getElementById('ai-model').value = data.ai_model || data.model || data.model_name || 'llama-3.3-70b-versatile';
+                document.getElementById('ai-model').value = data.ai_model || data.model || data.model_name || 'openai/gpt-oss-120b';
                 document.getElementById('ai-key').value = data.api_key || '';
                 document.getElementById('ai-temp').value = data.ai_temperature ?? data.temperature ?? 0.7;
                 document.getElementById('ai-lang').value = data.response_language || data.language || data.reply_language || 'Hinglish';
@@ -273,7 +273,7 @@ export function initAIConfig() {
             btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Saving...`;
         }
         const providerVal = document.getElementById('ai-provider').value;
-        const modelVal = document.getElementById('ai-model').value.trim() || 'llama-3.3-70b-versatile';
+        const modelVal = document.getElementById('ai-model').value.trim() || 'openai/gpt-oss-120b';
         const tempVal = parseFloat(document.getElementById('ai-temp').value) || 0.7;
         const langVal = document.getElementById('ai-lang').value.trim() || 'Hinglish';
         const phoneVal = document.getElementById('ai-alert-phone').value.trim();
@@ -380,7 +380,7 @@ export function initAIConfig() {
                 query: msg,
                 message: msg,
                 provider: document.getElementById('ai-provider')?.value || 'Groq',
-                model: document.getElementById('ai-model')?.value || 'llama-3.3-70b-versatile',
+                model: document.getElementById('ai-model')?.value || 'openai/gpt-oss-120b',
                 api_key: document.getElementById('ai-key')?.value || '',
                 temperature: parseFloat(document.getElementById('ai-temp')?.value) || 0.7,
                 system_prompt: document.getElementById('ai-prompt')?.value || '',

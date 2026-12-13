@@ -776,87 +776,6 @@ func tryHandleAdminSelfServiceCommand(
 	return false, "", false, "", nil
 }
 
-// buildAdminVendorManagerSystemPrompt crafts the system prompt for WaMart's Vendor Support Manager AI,
-// injecting ai.system_prompt, ai.store_policies, matched vendor live context, and subscription_plans.
-func buildAdminVendorManagerSystemPrompt(vendor *ramstore.ManagedVendor, vm ramstore.VendorManagementState, aiCfg ramstore.AIConfig, botProfile ramstore.VendorProfile) string {
-	var sb strings.Builder
-
-	sb.WriteString("You are WaMart's official Vendor Support Manager on WhatsApp. ")
-	sb.WriteString("You help WaMart store owners with their subscription plans, renewals, store setup, WhatsApp bot connectivity, UPI configuration, and WaMart Digital Mall onboarding/eligibility.\n")
-	sb.WriteString("STRICT RULES:\n")
-	sb.WriteString("- NEVER act as a grocery store, retail shop, or take customer product/cart orders.\n")
-	sb.WriteString("- Reply naturally, warmly, and concisely in the vendor's language (English or Hinglish matching their message) formatted cleanly for WhatsApp.\n")
-	sb.WriteString("- Never invent plan prices, dates, or vendor metrics — use ONLY the live context provided below.\n")
-	sb.WriteString("- Remind vendors they can use instant commands: `my plan`, `renew`, `store status`, `mall status`, `help` whenever helpful.\n\n")
-
-	if sp := strings.TrimSpace(aiCfg.SystemPrompt); sp != "" {
-		sb.WriteString("ADMIN CUSTOM INSTRUCTIONS:\n")
-		sb.WriteString(sp + "\n\n")
-	}
-
-	policies := strings.TrimSpace(aiCfg.StorePolicies)
-	if policies == "" {
-		policies = strings.TrimSpace(botProfile.StorePolicies)
-	}
-	if policies != "" {
-		sb.WriteString("PLATFORM POLICIES:\n")
-		sb.WriteString(policies + "\n\n")
-	}
-
-	sb.WriteString("MATCHED VENDOR LIVE CONTEXT:\n")
-	if vendor != nil {
-		statusStr := "Active"
-		if vendor.IsPlanExpired {
-			statusStr = "Expired"
-		}
-		upiStr := strings.TrimSpace(vendor.UPIID)
-		if upiStr == "" {
-			upiStr = "Not Configured"
-		}
-		botStr := "Disconnected"
-		if vendor.BotConnected {
-			botStr = "Connected"
-		}
-		sb.WriteString(fmt.Sprintf("- Store Name: %s\n", vendor.StoreName))
-		sb.WriteString(fmt.Sprintf("- Username: %s\n", vendor.Username))
-		sb.WriteString(fmt.Sprintf("- Plan Name: %s (ID: %s)\n", vendor.PlanName, vendor.PlanID))
-		sb.WriteString(fmt.Sprintf("- Plan Valid Until: %s\n", vendor.PlanValidUntil))
-		sb.WriteString(fmt.Sprintf("- Days Remaining: %d\n", vendor.DaysRemaining))
-		sb.WriteString(fmt.Sprintf("- Plan Status: %s\n", statusStr))
-		sb.WriteString(fmt.Sprintf("- Bot Connected: %s\n", botStr))
-		if strings.TrimSpace(vendor.BotPublicURL) != "" {
-			sb.WriteString(fmt.Sprintf("- Bot Public URL: %s\n", vendor.BotPublicURL))
-		}
-		if strings.TrimSpace(vendor.StoreURL) != "" {
-			sb.WriteString(fmt.Sprintf("- Store URL: %s\n", vendor.StoreURL))
-		}
-		sb.WriteString(fmt.Sprintf("- Vendor UPI ID: %s\n", upiStr))
-	} else {
-		sb.WriteString("- Sender phone is NOT matched in managed_vendors (unregistered or messaging from a different number). Politely assist with general WaMart vendor queries or ask them to message from their registered owner phone.\n")
-	}
-
-	if len(vm.SubscriptionPlans) > 0 {
-		sb.WriteString("\nACTIVE WAMART SUBSCRIPTION PLANS:\n")
-		for _, p := range vm.SubscriptionPlans {
-			sb.WriteString(fmt.Sprintf("- %s (id=%s): Monthly ₹%.0f | Yearly ₹%.0f | Validity %d days",
-				p.Name, p.ID, p.MonthlyPrice, p.YearlyPrice, p.ValidityDays))
-			if strings.TrimSpace(p.Description) != "" {
-				sb.WriteString(" — " + strings.TrimSpace(p.Description))
-			}
-			sb.WriteString("\n")
-		}
-	}
-
-	if vm.Settings.WhatsAppPlanRenewalQR && strings.TrimSpace(vm.OwnerPaymentGateway.UPIVPA) != "" {
-		sb.WriteString("\nNOTE: Instant WhatsApp UPI QR renewal is ENABLED. Tell the vendor to type `renew` or `upgrade` if they want to pay right now on WhatsApp.\n")
-	}
-	if esc := strings.TrimSpace(vm.Settings.SupportEscalationPhone); esc != "" {
-		sb.WriteString(fmt.Sprintf("SUPPORT ESCALATION PHONE: +%s\n", FormatPhone(esc)))
-	}
-
-	return sb.String()
-}
-
 // ProcessAdminVendorText handles an incoming message in admin_vendor_manager mode.
 // Used by both live WhatsApp messages (allowWhatsAppSideEffects=true) and /api/ai/test playground (allowWhatsAppSideEffects=false).
 func ProcessAdminVendorText(phone, incomingText string, allowWhatsAppSideEffects bool, client *whatsmeow.Client) (replyText string, qrSent bool, handledCommand string, err error) {
@@ -872,22 +791,19 @@ func ProcessAdminVendorText(phone, incomingText string, allowWhatsAppSideEffects
 		return cmdReply, sentQR, cmdName, cmdErr
 	}
 
-	// 2. Natural-Language Vendor Support LLM (strictly last 10 messages in bot RAM only)
+	// 2. Natural-Language Vendor Support LLM (100% static cacheable prefix + dynamic vendor turn context, last 10 msgs in RAM only)
 	botUser := adminBotUsername()
 	cfg := GetUserConfigRAM(botUser)
 	aiCfg := ramstore.Global.GetAI()
 	botProfile := ramstore.Global.GetVendor()
-	sysPrompt := buildAdminVendorManagerSystemPrompt(matchedVendor, vm, aiCfg, botProfile)
+	staticSysPrompt, prefixHash, prefixTok := BuildStaticAdminVendorManagerSystemPrompt(vm, aiCfg, botProfile)
 
-	history := getSlidingWindowRAM(botUser, cleanPhone)
-	if len(history) == 0 || history[len(history)-1].Role != "user" || history[len(history)-1].Content != strings.TrimSpace(incomingText) {
-		history = append(history, ChatMessage{Role: "user", Content: strings.TrimSpace(incomingText)})
-	}
-	if len(history) > ramstore.MaxChatsPerCustomer {
-		history = history[len(history)-ramstore.MaxChatsPerCustomer:]
-	}
+	rawHistory := getSlidingWindowRAM(botUser, cleanPhone)
+	history := BuildAdminTurnHistory(matchedVendor, incomingText, rawHistory)
+	log.Printf("💾 [TokenCache AdminManager] +%s | prefix=%s (~%d static_tok) | hist=%d",
+		cleanPhone, prefixHash[:8], prefixTok, len(history))
 
-	rawReply, llmErr := callAIWithKeyFallback(botUser, cfg, sysPrompt, history, false)
+	rawReply, llmErr := callAIWithKeyFallback(botUser, cfg, staticSysPrompt, history, false)
 	if llmErr != nil {
 		return "", false, "llm_error", llmErr
 	}
